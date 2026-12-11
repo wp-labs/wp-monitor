@@ -184,6 +184,7 @@ export async function fetchMetrics(
   endTime: string,
   nodeIds?: string[],
   filters?: Array<{ packageName: string; ruleNames: string[] }>,
+  missSource?: "vlog" | "file",
 ) {
   const { start: normalizedStart, end: normalizedEnd } = normalizeTimeRange(
     startTime,
@@ -202,6 +203,7 @@ export async function fetchMetrics(
       rule_names: f.ruleNames,
     }));
   }
+  if (missSource) body.miss_source = missSource;
   const data = await requestPostJson<LayersMetricsResponse>("/api/v1/wp-monitor/layers/metrics", body);
   return data.data;
 }

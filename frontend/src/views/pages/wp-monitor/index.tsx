@@ -51,6 +51,7 @@ import type {
   NodeTimeSeries,
   VlogRecord,
 } from "@/types/monitor";
+import { ApiError } from "@/types/monitor";
 import { useTheme } from "@/context/ThemeContext";
 import logoDarkUrl from "@/assets/logo-dark.png";
 import logoLightUrl from "@/assets/logo-light.png";
@@ -297,6 +298,8 @@ export default function WpMonitorPage() {
   const [isTimeDraftDirty, setIsTimeDraftDirty] = useState(false);
 
   const [parseFilter, setParseFilter] = useState<"withData" | "noData">("withData");
+  const [sourceFilter, setSourceFilter] = useState<"withData" | "noData">("withData");
+  const [sinkFilter, setSinkFilter] = useState<"withData" | "noData">("withData");
   const PARSE_PAGE_SIZE = 20;
   const [parsePage, setParsePage] = useState(1);
   const scopeModeRef = useRef<"log" | "package">("log");
@@ -354,7 +357,17 @@ export default function WpMonitorPage() {
   async function loadSnapshot(start = startTime, end = endTime, ms = missSource) {
     try {
       setError("");
-      const data = await fetchSnapshot(start, end, ms);
+      let data: LayerSnapshot;
+      try {
+        data = await fetchSnapshot(start, end, ms);
+      } catch (err) {
+        // 本地记住的数据源可能已从后端配置中移除，只在明确未配置时切换一次。
+        if (!(err instanceof ApiError) || err.code !== "conf.not_found") throw err;
+        const fallback = ms === "file" ? "vlog" : "file";
+        data = await fetchSnapshot(start, end, fallback);
+        setMissSource(fallback);
+        localStorage.setItem("missSource", fallback);
+      }
       setSnapshot(data);
       setExpandedPackages(data.parses.map((parseItem) => parseItem.id));
       setExpandedGroups(data.sinks.map((group) => group.id));
@@ -379,7 +392,7 @@ export default function WpMonitorPage() {
       const nextRange = resolveAutoRefreshRange(activeRangeKey, startTime, endTime);
       const nextStart = nextRange.start;
       const nextEnd = nextRange.end;
-      const data = await fetchMetrics(nextStart, nextEnd, ids, pkgFilters);
+      const data = await fetchMetrics(nextStart, nextEnd, ids, pkgFilters, missSource);
 
       const prevVer = snap.meta.layer_versions;
       const nextVer = data.layer_versions;
@@ -505,7 +518,19 @@ export default function WpMonitorPage() {
   );
   const parseMultiSeries = useMemo(
     () =>
-      (parseSeriesList ?? []).map((seriesItem) => ({
+      (parseSeriesList ?? []).filter((seriesItem) => {
+        if (!snapshot || !scopeSeriesRequest) return true;
+        if (scopeSeriesRequest.scope === "source") {
+          return snapshot.sources.some((node) => node.id === seriesItem.node_id &&
+            (sourceFilter === "withData" ? node.metrics.log_rate_eps > 0 : node.metrics.log_rate_eps === 0));
+        }
+        if (scopeSeriesRequest.scope === "sink") {
+          return snapshot.sinks.some((group) => group.sinks.some((sinkItem) =>
+            sinkItem.id === seriesItem.node_id &&
+            (sinkFilter === "withData" ? sinkItem.metrics.log_rate_eps > 0 : sinkItem.metrics.log_rate_eps === 0)));
+        }
+        return true;
+      }).map((seriesItem) => ({
         name: seriesItem.node_id,
         points:
           detailTrendMetricMode === "count"
@@ -524,7 +549,7 @@ export default function WpMonitorPage() {
           return color;
         })(),
       })),
-    [detailTrendMetricMode, parseSeriesList, theme],
+    [detailTrendMetricMode, parseSeriesList, scopeSeriesRequest, sinkFilter, snapshot, sourceFilter, theme],
   );
   const visibleParseMultiSeries = useMemo(
     () =>
@@ -550,6 +575,25 @@ export default function WpMonitorPage() {
     );
   }, [snapshot]);
   const isSearching = useMemo(() => !!parseQuery.trim(), [parseQuery]);
+
+  // 各层统一按当前统计窗口的速率判断活跃状态，累计数量不参与筛选。
+  const filteredSources = useMemo(() => snapshot?.sources.filter((node) =>
+    sourceFilter === "withData" ? node.metrics.log_rate_eps > 0 : node.metrics.log_rate_eps === 0,
+  ) ?? [], [snapshot, sourceFilter]);
+  const filteredSinks = useMemo(() => snapshot?.sinks.flatMap((group) => {
+    const sinks = group.sinks.filter((sinkItem) =>
+      sinkFilter === "withData" ? sinkItem.metrics.log_rate_eps > 0 : sinkItem.metrics.log_rate_eps === 0,
+    );
+    return sinks.length > 0 ? [{
+      ...group,
+      sinks,
+      metrics: {
+        ...group.metrics,
+        log_rate_eps: sinks.reduce((total, sinkItem) => total + sinkItem.metrics.log_rate_eps, 0),
+        log_count: sinks.reduce((total, sinkItem) => total + sinkItem.metrics.log_count, 0),
+      },
+    }] : [];
+  }) ?? [], [snapshot, sinkFilter]);
 
   const filteredParses = useMemo(() => {
     if (!snapshot) return [];
@@ -657,7 +701,7 @@ export default function WpMonitorPage() {
         const nextStart = new Date(nextEndMs - durationMs).toISOString();
         const nextEnd = new Date(nextEndMs).toISOString();
         const [detailResp, seriesResp] = await Promise.all([
-          fetchNodeDetail(selectedNode, nextStart, nextEnd),
+          fetchNodeDetail(selectedNode, nextStart, nextEnd, missSource),
           fetchNodeTimeSeries(
             selectedNode,
             nextStart,
@@ -696,6 +740,7 @@ export default function WpMonitorPage() {
     refreshIntervalSec,
     detailTrendMetricMode,
     parseSeriesList,
+    missSource,
     t,
     activeTab,
   ]);
@@ -1666,6 +1711,7 @@ export default function WpMonitorPage() {
           <div className="columns">
             <section className="lane">
               <div className="lane-head">
+                <div className="filter-toggle" style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <div
                   className={`lane-title lane-title-clickable lane-title--with-icon ${selectedNode === "__source__" ? "selected" : ""}`}
                   onClick={() =>
@@ -1680,11 +1726,14 @@ export default function WpMonitorPage() {
                     <Database className="lane-title__icon" size={14} strokeWidth={2.1} aria-hidden="true" />
                     <span>{t("monitor.layer.source")}</span>
                   </span>
-                  <span className="lane-count">{snapshot.sources.length}</span>
+                  <span className="lane-count">{filteredSources.length}</span>
+                </div>
+                <Button size="small" type={sourceFilter === "withData" ? "primary" : "default"} onClick={() => setSourceFilter("withData")}>{t("monitor.parse.active")}</Button>
+                <Button size="small" type={sourceFilter === "noData" ? "primary" : "default"} onClick={() => setSourceFilter("noData")}>{t("monitor.parse.silent")}</Button>
                 </div>
               </div>
               <div className="lane-scroll">
-                {snapshot.sources.map((node) => (
+                {filteredSources.map((node) => (
                   <article
                     key={node.id}
                     className={nodeClass("node node--source", node.id, "source")}
@@ -1915,6 +1964,7 @@ export default function WpMonitorPage() {
 
             <section className="lane">
               <div className="lane-head">
+                <div className="filter-toggle" style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <div
                   className={`lane-title lane-title-clickable lane-title--with-icon ${selectedNode === "__sink__" ? "selected" : ""}`}
                   onClick={() =>
@@ -1930,8 +1980,11 @@ export default function WpMonitorPage() {
                     <span>{t("monitor.layer.sink")}</span>
                   </span>
                 </div>
+                <Button size="small" type={sinkFilter === "withData" ? "primary" : "default"} onClick={() => setSinkFilter("withData")}>{t("monitor.parse.active")}</Button>
+                <Button size="small" type={sinkFilter === "noData" ? "primary" : "default"} onClick={() => setSinkFilter("noData")}>{t("monitor.parse.silent")}</Button>
+                </div>
                 <div className="lane-actions">
-                  <Button size="small" onClick={() => setExpandedGroups(snapshot.sinks.map((group) => group.id))}>
+                  <Button size="small" onClick={() => setExpandedGroups(filteredSinks.map((group) => group.id))}>
                     {t("common.expandAll")}
                   </Button>
                   <Button size="small" onClick={() => setExpandedGroups([])}>
@@ -1963,7 +2016,7 @@ export default function WpMonitorPage() {
                   </div>
                   <div className="node__sub">{t("monitor.miss.description")}</div>
                 </article>
-                {snapshot.sinks.map((group) => {
+                {filteredSinks.map((group) => {
                   const isExpanded = expandedGroups.includes(group.id);
                   const handleGroupClick = () => {
                     void openParseTimeseries(

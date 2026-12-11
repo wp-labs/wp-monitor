@@ -402,10 +402,12 @@ body::before {
 .lane-head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
   gap: 8px;
   padding: 0 8px;
 }
+.lane-head .filter-toggle { flex-wrap: wrap; min-width: 0; }
 .lane-title {
   font-size: 13px;
   color: var(--text-sub);
