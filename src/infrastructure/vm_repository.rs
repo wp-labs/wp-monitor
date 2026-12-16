@@ -1405,15 +1405,11 @@ mod tests {
     async fn mock_vm(
         path: &str,
         handler: impl Fn(HashMap<String, String>, usize) -> actix_web::HttpResponse
-            + Clone
-            + Send
-            + Sync
-            + 'static,
-    ) -> (
-        VmHttpRepository,
-        actix_web::dev::ServerHandle,
-        CallLog,
-    ) {
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    ) -> (VmHttpRepository, actix_web::dev::ServerHandle, CallLog) {
         use actix_web::{App, HttpServer, web};
         let calls = CallLog::new(std::sync::Mutex::new(Vec::new()));
         let records = calls.clone();
@@ -1504,7 +1500,12 @@ mod tests {
         assert_eq!(src[0].log_rate_eps.len(), 304);
         let log = calls.lock().unwrap();
         assert_eq!(log.len(), 8); // 7 片成功 + 1 片失败即停
-        assert_day_slices(&log[..7], week.start_time.timestamp(), week.end_time.timestamp(), 2000);
+        assert_day_slices(
+            &log[..7],
+            week.start_time.timestamp(),
+            week.end_time.timestamp(),
+            2000,
+        );
         assert!(log[0]["query"].contains("present_over_time"));
         assert!(log[7]["query"].contains(VmHttpRepository::SINK_GROUP_EXCLUDE_MATCHER));
         for (i, point) in src[0].log_rate_eps.iter().enumerate() {
@@ -1565,8 +1566,18 @@ mod tests {
         let log = calls.lock().unwrap();
         // 成功一轮 7 片 + 失败轮：第一批 7 片后第二批首片失败。
         assert_eq!(log.len(), 15);
-        assert_day_slices(&log[..7], week.start_time.timestamp(), week.end_time.timestamp(), 5_000);
-        assert_day_slices(&log[7..14], week.start_time.timestamp(), week.end_time.timestamp(), 5_000);
+        assert_day_slices(
+            &log[..7],
+            week.start_time.timestamp(),
+            week.end_time.timestamp(),
+            5_000,
+        );
+        assert_day_slices(
+            &log[7..14],
+            week.start_time.timestamp(),
+            week.end_time.timestamp(),
+            5_000,
+        );
         let q = &log[0]["query"];
         assert_eq!(q.matches("increase_pure(").count(), 1);
         assert_eq!(q.matches("present_over_time(").count(), 1);
