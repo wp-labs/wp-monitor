@@ -4,21 +4,6 @@ import type {
   NodeMetricsItem,
 } from '@/types/monitor';
 
-export function collectAllNodeIds(snapshot: LayerSnapshot): string[] {
-  const ids: string[] = [];
-  snapshot.sources.forEach((sourceNode) => ids.push(sourceNode.id));
-  snapshot.parses.forEach((parseItem) => {
-    ids.push(parseItem.id);
-    parseItem.logs.forEach((logItem) => ids.push(logItem.id));
-  });
-  snapshot.sinks.forEach((group) => {
-    ids.push(group.id);
-    group.sinks.forEach((sink) => ids.push(sink.id));
-  });
-  ids.push(snapshot.miss.id);
-  return ids;
-}
-
 export function applyMetricsToSnapshot(
   snapshot: LayerSnapshot,
   items: NodeMetricsItem[],

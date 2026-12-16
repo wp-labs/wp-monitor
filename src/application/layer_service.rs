@@ -19,6 +19,45 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
+/// 只比较结构字段。父子节点分别排序，避免 VM 返回顺序或采集时间触发整图刷新。
+fn topology_versions(data: &VmSnapshotData) -> LayerVersions {
+    let mut sources = data
+        .sources
+        .iter()
+        .map(|s| (&s.id, &s.name, &s.protocol))
+        .collect::<Vec<_>>();
+    let mut parses = data
+        .parses
+        .iter()
+        .map(|p| {
+            let mut rules = p.logs.iter().map(|l| (&l.id, &l.name)).collect::<Vec<_>>();
+            rules.sort_unstable();
+            (&p.id, &p.package_name, rules)
+        })
+        .collect::<Vec<_>>();
+    let mut sinks = data
+        .sinks
+        .iter()
+        .map(|g| {
+            let mut nodes = g
+                .sinks
+                .iter()
+                .map(|s| (&s.id, &s.sink_name))
+                .collect::<Vec<_>>();
+            nodes.sort_unstable();
+            (&g.id, &g.sink_group, nodes)
+        })
+        .collect::<Vec<_>>();
+    sources.sort_unstable();
+    parses.sort_unstable();
+    sinks.sort_unstable();
+    LayerVersions {
+        source_version: stable_hash_json(&sources),
+        parse_version: stable_hash_json(&parses),
+        sink_version: stable_hash_json(&sinks),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CachedSourceNode {
     id: String,
@@ -356,12 +395,7 @@ impl LayerService {
             self.merge_snapshot_with_cache(raw_snapshot).await
         };
 
-        // 版本号采用“结构稳定哈希”，用于前端识别层结构是否变化。
-        let versions = LayerVersions {
-            source_version: stable_hash_json(&snapshot_data.sources),
-            parse_version: stable_hash_json(&snapshot_data.parses),
-            sink_version: stable_hash_json(&snapshot_data.sinks),
-        };
+        let versions = topology_versions(&snapshot_data);
 
         let meta = SnapshotMeta {
             generated_at: Utc::now().to_rfc3339(),
@@ -717,5 +751,74 @@ impl LayerService {
         self.vm_repo
             .get_layer_metrics(&today_query, &last_minute_query, tenant_id)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::model::{
+        LogTypeNode, ParseNode, SinkGroupNode, SinkLeafNode, SourceNode, SysMetrics,
+    };
+
+    #[test]
+    fn versions_ignore_metrics_and_order_but_detect_structure_changes() {
+        let metrics = MetricsSnapshot {
+            log_rate_eps: 1.0,
+            log_count: 1,
+            collected_at: "t1".into(),
+        };
+        let mut data = VmSnapshotData {
+            sources: vec![SourceNode {
+                id: "s".into(),
+                name: "in".into(),
+                protocol: "tcp".into(),
+                metrics: metrics.clone(),
+            }],
+            parses: vec![ParseNode {
+                id: "p".into(),
+                package_name: "pkg".into(),
+                metrics: metrics.clone(),
+                logs: ["a", "b"]
+                    .into_iter()
+                    .map(|name| LogTypeNode {
+                        id: name.into(),
+                        name: name.into(),
+                        metrics: metrics.clone(),
+                    })
+                    .collect(),
+            }],
+            sinks: vec![SinkGroupNode {
+                id: "g".into(),
+                sink_group: "out".into(),
+                metrics: metrics.clone(),
+                sinks: vec![SinkLeafNode {
+                    id: "n".into(),
+                    sink_group: "out".into(),
+                    sink_name: "node".into(),
+                    metrics,
+                }],
+            }],
+            sys_metrics: SysMetrics {
+                cpu_usage_pct: 0.0,
+                memory_used_mb: 0,
+            },
+        };
+        let before = topology_versions(&data);
+        data.sources[0].metrics.collected_at = "t2".into();
+        data.parses[0].logs.reverse();
+        data.parses[0].logs[0].metrics.log_count = 99;
+        data.sinks[0].sinks[0].metrics.log_rate_eps = 2.0;
+        let after = topology_versions(&data);
+        assert_eq!(before.source_version, after.source_version);
+        assert_eq!(before.parse_version, after.parse_version);
+        assert_eq!(before.sink_version, after.sink_version);
+        data.sources[0].name.push('2');
+        data.parses[0].logs.pop();
+        data.sinks[0].sinks.clear();
+        let changed = topology_versions(&data);
+        assert_ne!(before.source_version, changed.source_version);
+        assert_ne!(before.parse_version, changed.parse_version);
+        assert_ne!(before.sink_version, changed.sink_version);
     }
 }

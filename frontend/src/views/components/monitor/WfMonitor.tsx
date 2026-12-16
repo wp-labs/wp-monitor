@@ -993,7 +993,10 @@ const EMPTY_PIPELINE: WfPipelineResponse = {
   rule: { rule_count: 0, total_state_machines: 0, hit_rate_pct: 0, total_emitted: 0, send_failed: 0, e2e_p99_ms: 0, total_matched: 0 },
 };
 
-export default function WfMonitor({ startTime, endTime, refreshIntervalSec, active = true }: { startTime: string; endTime: string; refreshIntervalSec: number; active?: boolean }) {
+export default function WfMonitor({ resolveRange, refreshIntervalSec }: {
+  resolveRange: () => { start: string; end: string };
+  refreshIntervalSec: number;
+}) {
   const { t } = useTranslation();
   const { theme } = useTheme();
   const palette = useMemo(() => getPalette(theme), [theme]);
@@ -1021,7 +1024,7 @@ export default function WfMonitor({ startTime, endTime, refreshIntervalSec, acti
   const [fsValueFormatter, setFsValueFormatter] = useState<((v: number) => string) | undefined>(undefined);
   const [fsAxisValueFormatter, setFsAxisValueFormatter] = useState<((v: number) => string) | undefined>(undefined);
   const [fsMetricTabs, setFsMetricTabs] = useState<{ key: string; label: string }[] | undefined>(undefined);
-  const [fsActiveMetric, setFsActiveMetric] = useState<string | undefined>(undefined);
+  const fsActiveMetric = fsChartKey === 'window' ? windowMetric : alertMetric;
 
   const chartColors = useMemo(() => {
     const isLight = theme === 'light-modern';
@@ -1031,131 +1034,102 @@ export default function WfMonitor({ startTime, endTime, refreshIntervalSec, acti
     };
   }, [theme]);
 
-  // Recreate on every render so SourceTable/AlertTable get fresh values;
-  // the loading cycle only depends on duration, not on this object.
-  const timeRange = useMemo(() => ({ start: startTime, end: endTime }), [startTime, endTime]);
+  // 同一轮概览、明细和图表使用同一时间范围。自定义时间始终使用选定的起止时间。
+  const [timeRange, setTimeRange] = useState(resolveRange);
+  const chartXRange = { xMin: Date.parse(timeRange.start), xMax: Date.parse(timeRange.end) };
+  const loadGenRef = useRef(0);
+  const metrics = useRef({ window: windowMetric, alerts: alertMetric });
+  const chartSeq = useRef({ window: 0, alerts: 0 });
+  const preparing = useRef(false);
 
-  const windowMetricRef = useRef(windowMetric);
-  windowMetricRef.current = windowMetric;
-  const alertMetricRef = useRef(alertMetric);
-  alertMetricRef.current = alertMetric;
-
-  // Track the time-range duration in ms. Updated on every render from props,
-  // but only changes meaningfully when the user picks a different range.
-  // Auto-refresh slides the window but keeps the same duration, so we avoid
-  // resetting the loading cycle on every parent update.
-  const durationMsRef = useRef(0);
-  const prevDurationMsRef = useRef(0);
-  {
-    const startMs = new Date(startTime).getTime();
-    const endMs = new Date(endTime).getTime();
-    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
-      durationMsRef.current = endMs - startMs;
+  async function loadChart(kind: 'window' | 'alerts', start: string, end: string) {
+    const gen = loadGenRef.current;
+    const seq = ++chartSeq.current[kind];
+    const metric = metrics.current[kind];
+    const current = () => gen === loadGenRef.current && seq === chartSeq.current[kind];
+    try {
+      const response = kind === 'window'
+        ? await fetchWfTimeseriesWindows(start, end, metric)
+        : await fetchWfTimeseriesAlerts(start, end, alertGroupBy, metric);
+      if (!current()) return;
+      if (kind === 'window') setWindowSeries(response.data);
+      else setAlertSeries(response.data);
+    } catch {
+      if (current()) setFetchError(t('monitor.wf.error.fetchFailed'));
     }
   }
 
-  const loadGenRef = useRef(0);
-
-  // 查询窗口和图表 x 轴保持一致：用 Date.now() 而非父组件 props，
-  // 避免 auto-refresh 时 props 更新滞后导致图表左侧出现空白。
-  const [chartXRange, setChartXRange] = useState(() => ({
-    xMin: new Date(startTime).getTime(),
-    xMax: new Date(endTime).getTime(),
-  }));
-
-  // Periodic refresh: the interval runs continuously without being reset
-  // on every parent auto-refresh. loadAll always uses Date.now() for the
-  // query window, so it stays fresh regardless of props.
-  useEffect(() => {
-    loadAll();
-    if (refreshIntervalSec <= 0) return;
-    const timer = setInterval(loadAll, refreshIntervalSec * 1000);
-    return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshIntervalSec]);
-
-  // When the tab becomes visible (switching from wparse to wfusion),
-  // immediately fetch fresh data instead of waiting for the next auto-refresh.
-  // Skip the initial mount to avoid double-fetch with the [refreshIntervalSec] effect.
-  const activeFirstRenderRef = useRef(true);
-  useEffect(() => {
-    if (activeFirstRenderRef.current) {
-      activeFirstRenderRef.current = false;
-      return;
+  function changeMetric(kind: 'window' | 'alerts', metric: string) {
+    if (metrics.current[kind] === metric) return;
+    metrics.current[kind] = metric;
+    if (kind === 'window') {
+      setWindowMetric(metric);
+      setWindowSeries([]);
+    } else {
+      setAlertMetric(metric);
+      setAlertSeries([]);
     }
-    if (active) {
-      loadAll();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active]);
+    // 概览还没返回时，第二阶段会直接使用最新指标。
+    if (preparing.current) return;
+    void loadChart(kind, timeRange.start, timeRange.end);
+  }
 
-  // When the user intentionally changes the time range (different duration),
-  // trigger an immediate fetch. Auto-refresh keeps the same duration so this
-  // does NOT fire on every parent update.
+  // 隐藏时由 Activity 清理定时器。一次刷新结束后才允许下一次轮询。
   useEffect(() => {
-    const curr = durationMsRef.current;
-    if (prevDurationMsRef.current !== 0 && prevDurationMsRef.current !== curr) {
-      loadAll();
-    }
-    prevDurationMsRef.current = curr;
-  }, [startTime, endTime]);
-
-  // 窗口指标切换时立即拉取时序
-  // Uses its own generation counter so it never invalidates in-flight loadAll responses.
-  const windowMetricGenRef = useRef(0);
-  useEffect(() => {
-    const gen = ++windowMetricGenRef.current;
-    const durationMs = durationMsRef.current;
-    const now = Date.now();
-    const e = new Date(now).toISOString();
-    const s = new Date(now - (durationMs > 0 ? durationMs : 5 * 60 * 1000)).toISOString();
-    fetchWfTimeseriesWindows(s, e, windowMetric)
-      .then((res) => { if (gen >= windowMetricGenRef.current) setWindowSeries(res.data); })
-      .catch(() => {});
-  }, [windowMetric]);
-
-  // 告警指标切换时立即拉取时序（复用 loadAll 的 generation counter，避免竞态）
-  useEffect(() => {
-    loadAll();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [alertMetric]);
+    let pending = false;
+    const refresh = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        await loadAll();
+      } finally {
+        pending = false;
+      }
+    };
+    void refresh();
+    const timer = refreshIntervalSec > 0
+      ? setInterval(refresh, refreshIntervalSec * 1000)
+      : undefined;
+    return () => {
+      clearInterval(timer);
+      loadGenRef.current++;
+    };
+  }, [resolveRange, refreshIntervalSec]);
 
   async function loadAll() {
     const gen = ++loadGenRef.current;
-    const durationMs = durationMsRef.current;
-    const now = Date.now();
-    const e = new Date(now).toISOString();
-    const s = new Date(now - (durationMs > 0 ? durationMs : 5 * 60 * 1000)).toISOString();
-
-    if (gen >= loadGenRef.current) setFetchError('');
+    const { start: s, end: e } = resolveRange();
+    preparing.current = true;
+    setTimeRange({ start: s, end: e });
+    setFetchError('');
 
     // 阶段 1：快照数据独立请求，每个到达即渲染，pipeline 最先到达则最快展示页面框架
     let phase1Errors = 0;
-    const p1 = fetchWfPipeline(s, e).then((res) => { if (gen >= loadGenRef.current) setPipeline(res.data); }).catch(() => { phase1Errors++; });
-    const p2 = fetchWfSources(s, e).then((res) => { if (gen >= loadGenRef.current) setSources(res.data); }).catch(() => { phase1Errors++; });
-    const p3 = fetchWfWindows(s, e).then((res) => { if (gen >= loadGenRef.current) setWindows(res.data); }).catch(() => { phase1Errors++; });
-    const p4 = fetchWfRules(s, e).then((res) => { if (gen >= loadGenRef.current) setRules(res.data); }).catch(() => { phase1Errors++; });
+    const p1 = fetchWfPipeline(s, e).then((res) => { if (gen === loadGenRef.current) setPipeline(res.data); }).catch(() => { phase1Errors++; });
+    const p2 = fetchWfSources(s, e).then((res) => { if (gen === loadGenRef.current) setSources(res.data); }).catch(() => { phase1Errors++; });
+    const p3 = fetchWfWindows(s, e).then((res) => { if (gen === loadGenRef.current) setWindows(res.data); }).catch(() => { phase1Errors++; });
+    const p4 = fetchWfRules(s, e).then((res) => { if (gen === loadGenRef.current) setRules(res.data); }).catch(() => { phase1Errors++; });
     await Promise.all([p1, p2, p3, p4]);
+    // 已离开页面或改变范围时，不再发起第二批时序查询。
+    if (gen !== loadGenRef.current) return;
 
-    if (gen >= loadGenRef.current && phase1Errors === 4) {
+    preparing.current = false;
+    if (phase1Errors === 4) {
+      setTimeseriesLoading(false);
       setFetchError(t('monitor.wf.error.fetchFailed'));
       return;
     }
 
-    // 阶段 2：时序数据（range query，可能较慢），批量更新
-    if (gen >= loadGenRef.current) setTimeseriesLoading(true);
-    const [tsRes, wsRes, asRes] = await Promise.allSettled([
+    // 各图表独立校验请求序号，避免旧指标的响应覆盖用户的新选择。
+    setTimeseriesLoading(true);
+    const [throughput] = await Promise.allSettled([
       fetchWfTimeseriesThroughput(s, e, throughputGroupBy),
-      fetchWfTimeseriesWindows(s, e, windowMetricRef.current),
-      fetchWfTimeseriesAlerts(s, e, alertGroupBy, alertMetricRef.current),
+      loadChart('window', s, e),
+      loadChart('alerts', s, e),
     ]);
-    if (gen >= loadGenRef.current) {
-      if (tsRes.status === 'fulfilled') setThroughputSeries(tsRes.value.data);
-      if (wsRes.status === 'fulfilled') setWindowSeries(wsRes.value.data);
-      if (asRes.status === 'fulfilled') setAlertSeries(asRes.value.data);
-      setChartXRange({ xMin: now - (durationMs > 0 ? durationMs : 5 * 60 * 1000), xMax: now });
-      setTimeseriesLoading(false);
-    }
+    if (gen !== loadGenRef.current) return;
+    if (throughput.status === 'fulfilled') setThroughputSeries(throughput.value.data);
+    setTimeseriesLoading(false);
   }
 
   const MAX_CHART_SERIES = 20;
@@ -1243,7 +1217,7 @@ export default function WfMonitor({ startTime, endTime, refreshIntervalSec, acti
           labelColor={chartColors.label}
           xMin={chartXRange.xMin}
           xMax={chartXRange.xMax}
-          onExpand={() => { setFsChartKey('throughput'); setFsTitle(t('monitor.wf.chart.throughput')); setFsYAxisUnit('eps'); setFsValueFormatter(undefined); setFsAxisValueFormatter(undefined); setFsMetricTabs(undefined); setFsActiveMetric(undefined); setFsOpen(true); }}
+          onExpand={() => { setFsChartKey('throughput'); setFsTitle(t('monitor.wf.chart.throughput')); setFsYAxisUnit('eps'); setFsValueFormatter(undefined); setFsAxisValueFormatter(undefined); setFsMetricTabs(undefined); setFsOpen(true); }}
           loading={timeseriesLoading}
         />
         <TrendChart
@@ -1263,8 +1237,8 @@ export default function WfMonitor({ startTime, endTime, refreshIntervalSec, acti
             { key: 'late', label: t('monitor.wf.chart.metricLate') },
           ]}
           activeMetric={windowMetric}
-          onMetricChange={setWindowMetric}
-          onExpand={() => { setFsChartKey('window'); setFsTitle(t('monitor.wf.chart.window')); setFsYAxisUnit(winFormatter.unit); setFsValueFormatter(undefined); setFsAxisValueFormatter(undefined); setFsMetricTabs([{ key: 'rows', label: t('monitor.wf.chart.metricRows') }, { key: 'memory', label: t('monitor.wf.chart.metricMemory') }, { key: 'late', label: t('monitor.wf.chart.metricLate') }]); setFsActiveMetric(windowMetric); setFsOpen(true); }}
+          onMetricChange={(key) => changeMetric('window', key)}
+          onExpand={() => { setFsChartKey('window'); setFsTitle(t('monitor.wf.chart.window')); setFsYAxisUnit(winFormatter.unit); setFsValueFormatter(undefined); setFsAxisValueFormatter(undefined); setFsMetricTabs([{ key: 'rows', label: t('monitor.wf.chart.metricRows') }, { key: 'memory', label: t('monitor.wf.chart.metricMemory') }, { key: 'late', label: t('monitor.wf.chart.metricLate') }]); setFsOpen(true); }}
           loading={timeseriesLoading}
         />
         <TrendChart
@@ -1281,8 +1255,8 @@ export default function WfMonitor({ startTime, endTime, refreshIntervalSec, acti
             { key: 'alertmatched', label: t('monitor.wf.chart.metricMatched') },
           ]}
           activeMetric={alertMetric}
-          onMetricChange={setAlertMetric}
-          onExpand={() => { setFsChartKey('alerts'); setFsTitle(t('monitor.wf.chart.alerts')); setFsYAxisUnit(t('monitor.wf.unit.times')); setFsValueFormatter(undefined); setFsAxisValueFormatter(undefined); setFsMetricTabs([{ key: 'alertcount', label: t('monitor.wf.chart.metricEmitted') }, { key: 'alertmatched', label: t('monitor.wf.chart.metricMatched') }]); setFsActiveMetric(alertMetric); setFsOpen(true); }}
+          onMetricChange={(key) => changeMetric('alerts', key)}
+          onExpand={() => { setFsChartKey('alerts'); setFsTitle(t('monitor.wf.chart.alerts')); setFsYAxisUnit(t('monitor.wf.unit.times')); setFsValueFormatter(undefined); setFsAxisValueFormatter(undefined); setFsMetricTabs([{ key: 'alertcount', label: t('monitor.wf.chart.metricEmitted') }, { key: 'alertmatched', label: t('monitor.wf.chart.metricMatched') }]); setFsOpen(true); }}
           loading={timeseriesLoading}
         />
       </div>
@@ -1300,8 +1274,7 @@ export default function WfMonitor({ startTime, endTime, refreshIntervalSec, acti
                       className={`ctab${t.key === fsActiveMetric ? ' active' : ''}`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        setFsActiveMetric(t.key);
-                        setWindowMetric(t.key);
+                        changeMetric(fsChartKey === 'window' ? 'window' : 'alerts', t.key);
                       }}
                     >
                       {t.label}

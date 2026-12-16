@@ -204,6 +204,7 @@ export const zhTW = {
       },
     },
     error: {
+      refreshFailed: '重新整理失敗，上次更新於 {{time}}',
       invalidTimeRange: '開始時間必須早於結束時間',
       invalidTimeFormat: '時間格式無效',
       nodeDetailFetchFailed: '節點詳情取得失敗',

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   App, Button, DatePicker, Divider, Input, InputNumber, Pagination, Segmented, Space, Spin, Switch, Tabs, Typography,
 } from "antd";
@@ -23,7 +23,6 @@ import dayjs, { type Dayjs } from "dayjs";
 
 import {
   applyMetricsToSnapshot,
-  collectAllNodeIds,
   fmtCount,
   fmtRate,
 } from "@/views/components/monitor/flowHelpers";
@@ -175,6 +174,11 @@ function filterLogsByMode(
   );
 }
 
+function selectedRuleNames(snapshot: LayerSnapshot | null, packageName: string, filter: "withData" | "noData") {
+  const pkg = snapshot?.parses.find((p) => p.package_name === packageName);
+  return pkg && filterLogsByMode(pkg.logs, filter).map((log) => log.name);
+}
+
 function buildQuickRange(key: string) {
   const now = new Date(nowWithLagMs());
   if (key === "today") {
@@ -233,8 +237,7 @@ export default function WpMonitorPage() {
   );
 
   const [activeTab, setActiveTab] = useState<'pipeline' | 'engine'>('pipeline');
-  const [enginePreloaded, setEnginePreloaded] = useState(false);
-  useEffect(() => { setEnginePreloaded(true); }, []);
+  const engineRangeChanged = useRef(false);
   const [appVersion, setAppVersion] = useState("");
   const [snapshot, setSnapshot] = useState<LayerSnapshot | null>(null);
   const [startTime, setStartTime] = useState(() => toIsoByMinutesAgo(5));
@@ -306,6 +309,22 @@ export default function WpMonitorPage() {
   const initialScopeOpened = useRef(false);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
+  // 拓扑用 gen 丢弃过期响应；scope 用计数防止与拓扑同时打 VM。
+  const pipelineLoad = useRef({ gen: 0, topology: false, scope: 0 });
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const beginTopology = () => {
+    const gen = ++pipelineLoad.current.gen;
+    pipelineLoad.current.topology = true;
+    return gen;
+  };
+  const topologyAlive = (gen: number) => gen === pipelineLoad.current.gen;
+  const endTopology = (gen: number) => {
+    if (topologyAlive(gen)) pipelineLoad.current.topology = false;
+  };
+  const invalidateTopology = () => {
+    pipelineLoad.current.gen += 1;
+    pipelineLoad.current.topology = false;
+  };
   const parseFilterRef = useRef(parseFilter);
   parseFilterRef.current = parseFilter;
   const [parseQuery, setParseQuery] = useState("");
@@ -327,6 +346,10 @@ export default function WpMonitorPage() {
   const isInitialMountRef = useRef(true);
   const userTimeChangeRef = useRef(false);
   const autoRefreshEnabled = refreshIntervalSec > 0 && activeRangeKey !== "custom";
+  const resolveEngineRange = useCallback(
+    () => resolveAutoRefreshRange(activeRangeKey, startTime, endTime),
+    [activeRangeKey, startTime, endTime],
+  );
   const missPageSize = detailFullscreen ? MISS_FULLSCREEN_PAGE_SIZE : MISS_PAGE_SIZE;
   const clampDetailPanelHeight = useCallback((h: number) => {
     const isMobile = window.innerWidth <= 768;
@@ -354,7 +377,8 @@ export default function WpMonitorPage() {
     setIsTimeDraftDirty(false);
   }, [startTime, endTime]);
 
-  async function loadSnapshot(start = startTime, end = endTime, ms = missSource) {
+  async function loadSnapshot(start = startTime, end = endTime, ms = missSource, syncDetail = false) {
+    const gen = beginTopology();
     try {
       setError("");
       let data: LayerSnapshot;
@@ -362,37 +386,44 @@ export default function WpMonitorPage() {
         data = await fetchSnapshot(start, end, ms);
       } catch (err) {
         // 本地记住的数据源可能已从后端配置中移除，只在明确未配置时切换一次。
+        if (!topologyAlive(gen)) return;
         if (!(err instanceof ApiError) || err.code !== "conf.not_found") throw err;
         const fallback = ms === "file" ? "vlog" : "file";
         data = await fetchSnapshot(start, end, fallback);
+        if (!topologyAlive(gen)) return;
         setMissSource(fallback);
         localStorage.setItem("missSource", fallback);
       }
+      if (!topologyAlive(gen)) return;
+      setRefreshFailed(false);
+      userTimeChangeRef.current = syncDetail;
       setSnapshot(data);
+      setStartTime(start);
+      setEndTime(end);
       setExpandedPackages(data.parses.map((parseItem) => parseItem.id));
       setExpandedGroups(data.sinks.map((group) => group.id));
     } catch (err) {
+      if (!topologyAlive(gen)) return;
+      setRefreshFailed(true);
       setError((err as Error).message);
     } finally {
+      endTopology(gen);
     }
   }
 
   async function refreshMetricsOnly() {
     const snap = snapshotRef.current;
-    if (!snap) return;
-    triggerRefreshSpin();
+    const load = pipelineLoad.current;
+    if (!snap || load.topology || load.scope > 0) return;
+    const gen = beginTopology();
     try {
-      const ids = collectAllNodeIds(snap);
-      const pkgFilters = filteredParsesRef.current
-        .map((pkg) => ({
-          packageName: pkg.package_name,
-          ruleNames: filterLogsByMode(pkg.logs, parseFilterRef.current).map((log) => log.name),
-        }))
-        .filter((f) => f.ruleNames.length > 0);
+      triggerRefreshSpin();
       const nextRange = resolveAutoRefreshRange(activeRangeKey, startTime, endTime);
       const nextStart = nextRange.start;
       const nextEnd = nextRange.end;
-      const data = await fetchMetrics(nextStart, nextEnd, ids, pkgFilters, missSource);
+      // 查询完整拓扑，让上一轮没有流量的规则也能恢复显示。
+      const data = await fetchMetrics(nextStart, nextEnd, undefined, undefined, missSource);
+      if (!topologyAlive(gen)) return;
 
       const prevVer = snap.meta.layer_versions;
       const nextVer = data.layer_versions;
@@ -405,27 +436,32 @@ export default function WpMonitorPage() {
         return;
       }
 
-      setSnapshot((prev) =>
-        prev ? applyMetricsToSnapshot(prev, data.items) : prev,
-      );
+      setRefreshFailed(false);
+      setSnapshot((prev) => prev && ({
+        ...applyMetricsToSnapshot(prev, data.items),
+        meta: { ...prev.meta, generated_at: data.generated_at, start_time: nextStart, end_time: nextEnd },
+      }));
       setStartTime(nextStart);
       setEndTime(nextEnd);
     } catch {
-      await loadSnapshot();
+      if (topologyAlive(gen)) setRefreshFailed(true);
+    } finally {
+      endTopology(gen);
     }
   }
 
   useEffect(() => {
     void loadSnapshot();
+    return () => { invalidateTopology(); };
   }, []);
 
   // 默认打开 Parse 趋势图
   useEffect(() => {
-    if (snapshot && !initialScopeOpened.current) {
+    if (activeTab === "pipeline" && snapshot && !initialScopeOpened.current) {
       initialScopeOpened.current = true;
       void openParseScope();
     }
-  }, [snapshot]);
+  }, [snapshot, activeTab]);
 
   useEffect(() => {
     let cancelled = false;
@@ -459,6 +495,7 @@ export default function WpMonitorPage() {
     refreshIntervalSec,
     isTimeSelectionPending,
     activeTab,
+    missSource,
   ]);
 
   useEffect(() => {
@@ -615,9 +652,6 @@ export default function WpMonitorPage() {
     });
   }, [snapshot, parseFilter, parseQuery, isSearching, parseSearchTargetPkgIds]);
 
-  const filteredParsesRef = useRef(filteredParses);
-  filteredParsesRef.current = filteredParses;
-
   const parsePages = useMemo(() => {
     const pages: (typeof filteredParses)[] = [];
     let cur: typeof filteredParses = [];
@@ -769,7 +803,20 @@ export default function WpMonitorPage() {
     const durationMs = endMs - startMs;
     let cancelled = false;
 
+    let retry: number | undefined;
     const refreshScopeTimeseries = async () => {
+      const load = pipelineLoad.current;
+      if (load.scope > 0 || retry !== undefined) return;
+      // 两个定时器可能同时到期。错开执行，避免趋势图每轮都被跳过。
+      if (load.topology) {
+        retry = window.setTimeout(() => {
+          retry = undefined;
+          if (!cancelled) void refreshScopeTimeseries();
+        }, 250);
+        return;
+      }
+      const seq = detailRequestSeqRef.current;
+      load.scope += 1;
       try {
         const filter = parseFilterRef.current;
         const nextEndMs = nowWithLagMs();
@@ -789,16 +836,10 @@ export default function WpMonitorPage() {
             pkgFilters,
           );
         } else {
-          let logNodeIds: string[] | undefined;
           const req = scopeSeriesRequest;
-          if (req.scope === "parse" && req.packageName) {
-            const snap = snapshotRef.current;
-            const pkg = snap?.parses.find((p) => p.package_name === req.packageName);
-            if (pkg) {
-              const logs = filterLogsByMode(pkg.logs, filter);
-              logNodeIds = logs.map((l) => l.name);
-            }
-          }
+          const logNodeIds = req.scope === "parse" && req.packageName
+            ? selectedRuleNames(snapshotRef.current, req.packageName, filter)
+            : undefined;
           timeseriesResp = await fetchParseTimeSeries(
             scopeSeriesRequest.scope,
             nextStart,
@@ -810,14 +851,16 @@ export default function WpMonitorPage() {
             logNodeIds,
           );
         }
-        if (cancelled) return;
+        if (cancelled || seq !== detailRequestSeqRef.current) return;
         setParseSeriesList(timeseriesResp.data ?? []);
         setDetailStartTime(nextStart);
         setDetailEndTime(nextEnd);
         setDrawerError("");
       } catch (err) {
-        if (cancelled) return;
+        if (cancelled || seq !== detailRequestSeqRef.current) return;
         setDrawerError((err as Error).message || t("monitor.error.scopeTimeseriesFetchFailed"));
+      } finally {
+        pipelineLoad.current.scope -= 1;
       }
     };
 
@@ -826,6 +869,7 @@ export default function WpMonitorPage() {
     }, refreshIntervalSec * 1000);
     return () => {
       cancelled = true;
+      window.clearTimeout(retry);
       clearInterval(timer);
     };
   }, [
@@ -906,42 +950,18 @@ export default function WpMonitorPage() {
         .join("|"),
     [filteredParses, parseFilter],
   );
-  const prevFilteredScopeSignature = useRef(filteredScopeSignature);
-
+  const requestedRules = useRef<string | undefined>(undefined);
+  // 指标切换已由 switchDetailTrendMetricMode 请求一次，此处只响应解析筛选变化。
   useEffect(() => {
-    if (!snapshot || !initialScopeOpened.current || detailViewMode !== "scope") return;
-
-    const scopeChanged = filteredScopeSignature !== prevFilteredScopeSignature.current;
-    prevFilteredScopeSignature.current = filteredScopeSignature;
-
+    if (activeTab !== "pipeline" || userTimeChangeRef.current || !snapshot || detailViewMode !== "scope") return;
     if (scopeModeRef.current === "package") {
-      if (scopeChanged) {
-        void openParseScope(false);
-      }
-    } else if (scopeModeRef.current === "log" && scopeSeriesRequest) {
-      const req = scopeSeriesRequest;
-      let logNodeIds: string[] | undefined;
-      if (req.scope === "parse" && req.packageName) {
-        const pkg = snapshot.parses.find((p) => p.package_name === req.packageName);
-        if (pkg) {
-          const logs = filterLogsByMode(pkg.logs, parseFilter);
-          logNodeIds = logs.map((l) => l.name);
-        }
-      }
-      void fetchParseTimeSeries(
-        req.scope,
-        detailStartTime,
-        detailEndTime,
-        detailTrendMetricMode,
-        undefined,
-        req.packageName, req.sinkGroup, logNodeIds,
-      ).then((resp) => {
-        setParseSeriesList(resp.data ?? []);
-      }).catch((err) => {
-        setDrawerError((err as Error).message || t("monitor.error.parseTimeseriesFetchFailed"));
-      });
+      void openParseScope(false);
+    } else if (scopeSeriesRequest?.scope === "parse" && scopeSeriesRequest.packageName) {
+      const rules = selectedRuleNames(snapshot, scopeSeriesRequest.packageName, parseFilter);
+      if (requestedRules.current === JSON.stringify(rules)) return;
+      void openParseTimeseries("parse", selectedNode, detailNodePill ?? "", scopeSeriesRequest.packageName, undefined, false);
     }
-  }, [detailTrendMetricMode, filteredScopeSignature]);
+  }, [filteredScopeSignature]);
 
   useEffect(() => {
     scopeSeriesColorMapRef.current.clear();
@@ -1228,6 +1248,7 @@ export default function WpMonitorPage() {
     showLoading = true,
   ): Promise<boolean> {
     const seq = ++detailRequestSeqRef.current;
+    pipelineLoad.current.scope += 1;
     scopeModeRef.current = "log";
     setDetailViewMode("scope");
     setDetailNodePill(normalizeNodePill(pillName));
@@ -1240,15 +1261,10 @@ export default function WpMonitorPage() {
     if (showLoading) setDrawerLoading(true);
     setDrawerError("");
     try {
-      // 按活跃/静默收集应查询的 log node_ids
-      let logNodeIds: string[] | undefined;
-      if (scope === "parse" && packageName) {
-        const pkg = snapshot?.parses.find((p) => p.package_name === packageName);
-        if (pkg) {
-          const logs = filterLogsByMode(pkg.logs, parseFilter);
-          logNodeIds = logs.map((l) => l.name);
-        }
-      }
+      const logNodeIds = scope === "parse" && packageName
+        ? selectedRuleNames(snapshot, packageName, parseFilter)
+        : undefined;
+      requestedRules.current = JSON.stringify(logNodeIds);
       const timeseriesResp = await fetchParseTimeSeries(
         scope,
         range.start,
@@ -1267,6 +1283,7 @@ export default function WpMonitorPage() {
       setDrawerError((err as Error).message || t("monitor.error.parseTimeseriesFetchFailed"));
       return false;
     } finally {
+      pipelineLoad.current.scope -= 1;
       if (detailRequestSeqRef.current !== seq) return false;
       setDrawerLoading(false);
     }
@@ -1281,6 +1298,7 @@ export default function WpMonitorPage() {
     showLoading = true,
   ): Promise<boolean> {
     const seq = ++detailRequestSeqRef.current;
+    pipelineLoad.current.scope += 1;
     scopeModeRef.current = "package";
     setDetailViewMode("scope");
     setDetailNodePill(normalizeNodePill("__parse__"));
@@ -1318,6 +1336,7 @@ export default function WpMonitorPage() {
       setDrawerError((err as Error).message || t("monitor.error.parseTimeseriesFetchFailed"));
       return false;
     } finally {
+      pipelineLoad.current.scope -= 1;
       if (detailRequestSeqRef.current !== seq) return false;
       setDrawerLoading(false);
     }
@@ -1359,10 +1378,9 @@ export default function WpMonitorPage() {
       isInitialMountRef.current = false;
       return;
     }
-    if (!selectedNode) return;
     const isUserChange = userTimeChangeRef.current;
     userTimeChangeRef.current = false;
-    if (!isUserChange) return;
+    if (!selectedNode || !isUserChange || activeTab !== "pipeline") return;
     if (detailViewMode === "node") {
       void openDetail(selectedNode, false);
     } else if (detailViewMode === "scope") {
@@ -1379,7 +1397,7 @@ export default function WpMonitorPage() {
         );
       }
     }
-  }, [startTime, endTime]);
+  }, [startTime, endTime, snapshot]);
 
   function togglePackage(pkgId: string) {
     setExpandedPackages((prev) =>
@@ -1403,12 +1421,16 @@ export default function WpMonitorPage() {
       return false;
     }
     setError("");
-    userTimeChangeRef.current = true;
     setIsTimeDraftDirty(false);
-    setStartTime(nextStart);
-    setEndTime(nextEnd);
     setIsRangePickerOpen(false);
-    await loadSnapshot(nextStart, nextEnd);
+    if (activeTab === "engine") {
+      engineRangeChanged.current = true;
+      setStartTime(nextStart);
+      setEndTime(nextEnd);
+    } else {
+      // 快照成功后再提交时间范围，避免包趋势与快照同时扫描整周数据。
+      await loadSnapshot(nextStart, nextEnd, missSource, true);
+    }
     return true;
   }
 
@@ -1601,7 +1623,15 @@ export default function WpMonitorPage() {
           </div>
           <Tabs
             activeKey={activeTab}
-            onChange={(k) => setActiveTab(k as 'pipeline' | 'engine')}
+            onChange={(k) => {
+              setActiveTab(k as 'pipeline' | 'engine');
+              if (k === "engine") {
+                invalidateTopology();
+              } else if (engineRangeChanged.current || !snapshotRef.current) {
+                engineRangeChanged.current = false;
+                void loadSnapshot(startTime, endTime, missSource, true);
+              }
+            }}
             className="wf-tabs"
             tabBarStyle={{ marginBottom: 0 }}
             items={[
@@ -1673,6 +1703,11 @@ export default function WpMonitorPage() {
             />
             <span className="wd-refresh-unit">{t("monitor.toolbar.secondsShort")}</span>
           </span>
+          {activeTab === "pipeline" && refreshFailed && snapshot && (
+            <span role="status">
+              {t("monitor.error.refreshFailed", { time: new Date(snapshot.meta.generated_at).toLocaleString() })}
+            </span>
+          )}
           <LanguageSwitcher />
           <ThemeSwitcher />
         </div>
@@ -1683,13 +1718,13 @@ export default function WpMonitorPage() {
         visibility: activeTab === 'engine' ? 'visible' : 'hidden',
         ...(activeTab === 'engine' ? { flex: 1, overflowY: 'auto' as const, minHeight: 0 } : { inset: 0 }),
       }}>
-        {(enginePreloaded || activeTab === 'engine') && (
+        <Activity mode={activeTab === 'engine' ? 'visible' : 'hidden'}>
           <Suspense fallback={<div style={{ padding: 24, color: 'var(--text-dim)' }}>加载中...</div>}>
             <div style={{ flex: 1, overflowY: 'auto', minHeight: 0 }}>
-              <WfMonitor startTime={startTime} endTime={endTime} refreshIntervalSec={refreshIntervalSec} active={activeTab === 'engine'} />
+              <WfMonitor resolveRange={resolveEngineRange} refreshIntervalSec={autoRefreshEnabled ? refreshIntervalSec : 0} />
             </div>
           </Suspense>
-        )}
+        </Activity>
       </div>
       {activeTab !== 'engine' && (
       <>

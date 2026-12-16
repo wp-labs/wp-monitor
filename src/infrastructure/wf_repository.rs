@@ -18,6 +18,8 @@ use tracing::debug;
 pub struct WfVmRepository {
     client: Client,
     base_url: String,
+    // 同一个实例的所有 Actix 工作线程共享配额，限制概览和时序子查询叠加。
+    query_slots: tokio::sync::Semaphore,
 }
 
 // ── VM API 响应类型 ──
@@ -71,6 +73,7 @@ impl WfVmRepository {
                 .build()
                 .expect("reqwest client build"),
             base_url: base_url.into().trim_end_matches('/').to_string(),
+            query_slots: tokio::sync::Semaphore::new(4),
         }
     }
 
@@ -169,6 +172,11 @@ impl WfVmRepository {
         promql: &str,
         at_unix: i64,
     ) -> Result<Vec<VmSeriesValue>, AppError> {
+        let _slot = self
+            .query_slots
+            .acquire()
+            .await
+            .expect("查询配额由仓储持有");
         let url = format!("{}/api/v1/query", self.base_url);
         let ctx = OperationContext::doing("wf_instant_query")
             .with_field("url", url.clone())
@@ -219,6 +227,11 @@ impl WfVmRepository {
         end_unix: i64,
         step: &str,
     ) -> Result<Vec<VmRangeSeries>, AppError> {
+        let _slot = self
+            .query_slots
+            .acquire()
+            .await
+            .expect("查询配额由仓储持有");
         let url = format!("{}/api/v1/query_range", self.base_url);
         let ctx = OperationContext::doing("wf_range_query")
             .with_field("url", url.clone())
@@ -840,5 +853,27 @@ impl WfRepository for WfVmRepository {
                 }
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 配额用尽时，两类查询都必须在发 HTTP 请求前等待。
+    #[tokio::test]
+    async fn instant_and_range_queries_share_slots() {
+        let repo = WfVmRepository::new("http://127.0.0.1:0");
+        let _held = repo.query_slots.acquire_many(4).await.unwrap();
+        let instant = repo.instant_query("up", 10);
+        let range = repo.range_query("up", 0, 10, "1s");
+        tokio::pin!(instant, range);
+        tokio::select! {
+            biased;
+            _ = &mut instant => panic!("即时查询绕过并发限制"),
+            _ = &mut range => panic!("时序查询绕过并发限制"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(repo.query_slots.available_permits(), 0);
     }
 }

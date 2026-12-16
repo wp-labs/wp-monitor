@@ -204,6 +204,7 @@ export const enUS = {
       },
     },
     error: {
+      refreshFailed: 'Refresh failed. Last updated at {{time}}',
       invalidTimeRange: 'Start time must be earlier than end time',
       invalidTimeFormat: 'Invalid time format',
       nodeDetailFetchFailed: 'Failed to fetch node detail',

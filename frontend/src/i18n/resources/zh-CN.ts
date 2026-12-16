@@ -202,6 +202,7 @@ export const zhCN = {
       },
     },
     error: {
+      refreshFailed: '刷新失败，上次更新于 {{time}}',
       invalidTimeRange: '开始时间必须早于结束时间',
       invalidTimeFormat: '时间格式无效',
       nodeDetailFetchFailed: '节点详情获取失败',
