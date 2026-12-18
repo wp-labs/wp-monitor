@@ -1,4 +1,4 @@
-import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import {
   App, Button, DatePicker, Divider, Input, InputNumber, Pagination, Segmented, Space, Spin, Switch, Tabs, Typography,
 } from "antd";
@@ -23,6 +23,7 @@ import dayjs, { type Dayjs } from "dayjs";
 
 import {
   applyMetricsToSnapshot,
+  clampPage,
   fmtCount,
   fmtRate,
 } from "@/views/components/monitor/flowHelpers";
@@ -65,6 +66,7 @@ const QUICK_RANGES = [
 ] as const;
 const MISS_PAGE_SIZE = 10;
 const MISS_FULLSCREEN_PAGE_SIZE = 24;
+const MAX_AUTO_REFRESH_MS = 24 * 60 * 60 * 1000;
 const REALTIME_END_LAG_MS = 5000;
 const PACKAGE_ICON_TONES = ["mint", "amber", "sky"] as const;
 
@@ -161,6 +163,13 @@ function toChartRangeMs(startIso: string, endIso: string) {
     return { xMin: undefined, xMax: undefined };
   }
   return { xMin: startMs, xMax: endMs };
+}
+
+// 仅对去重键排序，保留原始请求和展示顺序。
+function packageSignature(filters: Array<{ packageName: string; ruleNames: string[] }>) {
+  return JSON.stringify(filters.map(({ packageName, ruleNames }) =>
+    JSON.stringify([packageName, [...ruleNames].sort()]),
+  ).sort());
 }
 
 function filterLogsByMode(
@@ -285,6 +294,7 @@ export default function WpMonitorPage() {
   const [expandedGroups, setExpandedGroups] = useState<string[]>([]);
 
   const [activeRangeKey, setActiveRangeKey] = useState<TimeRangeKey>("5m");
+  const [pendingRange, setPendingRange] = useState<{ key: TimeRangeKey; long: boolean } | null>(null);
   const [draftStart, setDraftStart] = useState<Date | null>(() =>
     toDateFromIso(toIsoByMinutesAgo(5)),
   );
@@ -304,7 +314,7 @@ export default function WpMonitorPage() {
   const [sourceFilter, setSourceFilter] = useState<"withData" | "noData">("withData");
   const [sinkFilter, setSinkFilter] = useState<"withData" | "noData">("withData");
   const PARSE_PAGE_SIZE = 20;
-  const [parsePage, setParsePage] = useState(1);
+  const [requestedParsePage, setParsePage] = useState(1);
   const scopeModeRef = useRef<"log" | "package">("log");
   const initialScopeOpened = useRef(false);
   const snapshotRef = useRef(snapshot);
@@ -312,16 +322,24 @@ export default function WpMonitorPage() {
   // 拓扑用 gen 丢弃过期响应；scope 用计数防止与拓扑同时打 VM。
   const pipelineLoad = useRef({ gen: 0, topology: false, scope: 0 });
   const [refreshFailed, setRefreshFailed] = useState(false);
+  const snapshotRequest = useRef<AbortController | null>(null);
   const beginTopology = () => {
+    snapshotRequest.current?.abort();
+    snapshotRequest.current = null;
+    setPendingRange(null);
     const gen = ++pipelineLoad.current.gen;
     pipelineLoad.current.topology = true;
     return gen;
   };
   const topologyAlive = (gen: number) => gen === pipelineLoad.current.gen;
   const endTopology = (gen: number) => {
-    if (topologyAlive(gen)) pipelineLoad.current.topology = false;
+    if (topologyAlive(gen)) {
+      pipelineLoad.current.topology = false;
+      setPendingRange(null);
+    }
   };
   const invalidateTopology = () => {
+    snapshotRequest.current?.abort();
     pipelineLoad.current.gen += 1;
     pipelineLoad.current.topology = false;
   };
@@ -342,10 +360,32 @@ export default function WpMonitorPage() {
   const scopeSeriesColorMapRef = useRef<Map<string, string>>(new Map());
   const scopeSeriesColorCursorRef = useRef(0);
   const detailRequestSeqRef = useRef(0);
+  const packageRequest = useRef<AbortController | null>(null);
+  const missSourceRef = useRef(missSource);
+  const missRequest = useRef<AbortController | null>(null);
+  const missSeq = useRef(0);
+  function cancelMissRequest() {
+    missSeq.current++;
+    missRequest.current?.abort();
+    missRequest.current = null;
+  }
+  function beginDetailRequest() {
+    cancelMissRequest();
+    packageRequest.current?.abort();
+    packageRequest.current = null;
+    return ++detailRequestSeqRef.current;
+  }
+  useEffect(() => () => {
+    packageRequest.current?.abort();
+    cancelMissRequest();
+  }, []);
   const missScrollRef = useRef<HTMLDivElement | null>(null);
   const isInitialMountRef = useRef(true);
   const userTimeChangeRef = useRef(false);
-  const autoRefreshEnabled = refreshIntervalSec > 0 && activeRangeKey !== "custom";
+  // 查询期间保留已生效的范围，暂停轮询，避免旧范围刷新干扰切换。
+  const longRange = pendingRange?.long === true || activeRangeKey === "week" ||
+    Date.parse(endTime) - Date.parse(startTime) > MAX_AUTO_REFRESH_MS;
+  const autoRefreshEnabled = !pendingRange && refreshIntervalSec > 0 && activeRangeKey !== "custom" && !longRange;
   const resolveEngineRange = useCallback(
     () => resolveAutoRefreshRange(activeRangeKey, startTime, endTime),
     [activeRangeKey, startTime, endTime],
@@ -377,25 +417,30 @@ export default function WpMonitorPage() {
     setIsTimeDraftDirty(false);
   }, [startTime, endTime]);
 
-  async function loadSnapshot(start = startTime, end = endTime, ms = missSource, syncDetail = false) {
+  async function loadSnapshot(start = startTime, end = endTime, ms = missSource, syncDetail = false, rangeKey?: TimeRangeKey) {
     const gen = beginTopology();
+    const controller = new AbortController();
+    snapshotRequest.current = controller;
+    if (rangeKey) {
+      setPendingRange({ key: rangeKey, long: Date.parse(end) - Date.parse(start) > MAX_AUTO_REFRESH_MS });
+    }
     try {
       setError("");
       let data: LayerSnapshot;
       try {
-        data = await fetchSnapshot(start, end, ms);
+        data = await fetchSnapshot(start, end, ms, controller.signal);
       } catch (err) {
         // 本地记住的数据源可能已从后端配置中移除，只在明确未配置时切换一次。
         if (!topologyAlive(gen)) return;
         if (!(err instanceof ApiError) || err.code !== "conf.not_found") throw err;
         const fallback = ms === "file" ? "vlog" : "file";
-        data = await fetchSnapshot(start, end, fallback);
+        data = await fetchSnapshot(start, end, fallback, controller.signal);
         if (!topologyAlive(gen)) return;
-        setMissSource(fallback);
-        localStorage.setItem("missSource", fallback);
+        selectMissSource(fallback);
       }
       if (!topologyAlive(gen)) return;
       setRefreshFailed(false);
+      if (rangeKey) setActiveRangeKey(rangeKey);
       userTimeChangeRef.current = syncDetail;
       setSnapshot(data);
       setStartTime(start);
@@ -404,6 +449,15 @@ export default function WpMonitorPage() {
       setExpandedGroups(data.sinks.map((group) => group.id));
     } catch (err) {
       if (!topologyAlive(gen)) return;
+      if (rangeKey && snapshotRef.current) {
+        // 过期请求已被 gen 拦截，只有最新的切换失败才提示。
+        resetTimeDraft();
+        const range = activeRangeKey === "custom"
+          ? [startTime, endTime].map(value => new Date(value).toLocaleString()).join(" – ")
+          : t(`monitor.quickRanges.${activeRangeKey}`);
+        message.warning(t("monitor.error.rangeChangeFailed", { range }));
+        return;
+      }
       setRefreshFailed(true);
       setError((err as Error).message);
     } finally {
@@ -553,9 +607,9 @@ export default function WpMonitorPage() {
     () => toChartRangeMs(detailStartTime, detailEndTime),
     [detailEndTime, detailStartTime],
   );
-  const parseMultiSeries = useMemo(
-    () =>
-      (parseSeriesList ?? []).filter((seriesItem) => {
+  const parseMultiSeries = useMemo(() => {
+    const lines = (parseSeriesList ?? [])
+      .filter((seriesItem) => {
         if (!snapshot || !scopeSeriesRequest) return true;
         if (scopeSeriesRequest.scope === "source") {
           return snapshot.sources.some((node) => node.id === seriesItem.node_id &&
@@ -567,7 +621,8 @@ export default function WpMonitorPage() {
             (sinkFilter === "withData" ? sinkItem.metrics.log_rate_eps > 0 : sinkItem.metrics.log_rate_eps === 0)));
         }
         return true;
-      }).map((seriesItem) => ({
+      })
+      .map((seriesItem) => ({
         name: seriesItem.node_id,
         points:
           detailTrendMetricMode === "count"
@@ -585,9 +640,11 @@ export default function WpMonitorPage() {
           scopeSeriesColorCursorRef.current += 1;
           return color;
         })(),
-      })),
-    [detailTrendMetricMode, parseSeriesList, scopeSeriesRequest, sinkFilter, snapshot, sourceFilter, theme],
-  );
+      }));
+    // 接口返回顺序不稳定时，图例/曲线叠放顺序会跳，排序后刷新更稳。
+    lines.sort((a, b) => a.name.localeCompare(b.name));
+    return lines;
+  }, [detailTrendMetricMode, parseSeriesList, scopeSeriesRequest, sinkFilter, snapshot, sourceFilter, theme]);
   const visibleParseMultiSeries = useMemo(
     () =>
       parseMultiSeries.filter(
@@ -673,7 +730,11 @@ export default function WpMonitorPage() {
   }, [filteredParses, parseFilter, isSearching, parseSearchTargetPkgIds]);
 
   const parseTotalPages = parsePages.length;
-  const parsePageItems = parsePages[Math.min(parsePage - 1, parseTotalPages - 1)] || [];
+  const parsePage = clampPage(requestedParsePage, parseTotalPages);
+  useEffect(() => {
+    if (parsePage !== requestedParsePage) setParsePage(parsePage);
+  }, [parsePage, requestedParsePage]);
+  const parsePageItems = parsePages[parsePage - 1] || [];
 
   const missPageItems = useMemo(() => {
     const offset = (missPage - 1) * missPageSize;
@@ -723,35 +784,48 @@ export default function WpMonitorPage() {
     if (
       !Number.isFinite(startMs) ||
       !Number.isFinite(endMs) ||
-      startMs >= endMs
+      startMs >= endMs ||
+      endMs - startMs > MAX_AUTO_REFRESH_MS
     )
       return;
     const durationMs = endMs - startMs;
-    let cancelled = false;
+    const controller = new AbortController();
+    let pending = false;
 
     const refreshSelectedNodeDetail = async () => {
+      if (pending) return;
+      pending = true;
+      const seq = detailRequestSeqRef.current;
+      const stale = () => controller.signal.aborted || seq !== detailRequestSeqRef.current;
       try {
         const nextEndMs = nowWithLagMs();
         const nextStart = new Date(nextEndMs - durationMs).toISOString();
         const nextEnd = new Date(nextEndMs).toISOString();
-        const [detailResp, seriesResp] = await Promise.all([
-          fetchNodeDetail(selectedNode, nextStart, nextEnd, missSource),
+        // 即使一个接口先失败，也要等另一个结束后才能开启下一轮。
+        const [detailResp, seriesResp] = await Promise.allSettled([
+          fetchNodeDetail(selectedNode, nextStart, nextEnd, missSource, controller.signal),
           fetchNodeTimeSeries(
             selectedNode,
             nextStart,
             nextEnd,
             detailTrendMetricMode,
+            undefined,
+            controller.signal,
           ),
         ]);
-        if (cancelled) return;
-        setDetail(detailResp.data);
-        setSeries(seriesResp.data);
+        if (stale()) return;
+        if (detailResp.status === "rejected") throw detailResp.reason;
+        if (seriesResp.status === "rejected") throw seriesResp.reason;
+        setDetail(detailResp.value.data);
+        setSeries(seriesResp.value.data);
         setDetailStartTime(nextStart);
         setDetailEndTime(nextEnd);
         setDrawerError("");
       } catch (err) {
-        if (cancelled) return;
+        if (stale()) return;
         setDrawerError((err as Error).message || t("monitor.error.nodeDetailFetchFailed"));
+      } finally {
+        pending = false;
       }
     };
 
@@ -759,7 +833,7 @@ export default function WpMonitorPage() {
       void refreshSelectedNodeDetail();
     }, refreshIntervalSec * 1000);
     return () => {
-      cancelled = true;
+      controller.abort();
       clearInterval(timer);
     };
   }, [
@@ -797,7 +871,8 @@ export default function WpMonitorPage() {
     if (
       !Number.isFinite(startMs) ||
       !Number.isFinite(endMs) ||
-      startMs >= endMs
+      startMs >= endMs ||
+      endMs - startMs > MAX_AUTO_REFRESH_MS
     )
       return;
     const durationMs = endMs - startMs;
@@ -828,12 +903,14 @@ export default function WpMonitorPage() {
             packageName: pkg.package_name,
             ruleNames: filterLogsByMode(pkg.logs, filter).map((log) => log.name),
           }));
+          packageRequest.current = new AbortController();
           timeseriesResp = await fetchPackagesTimeSeries(
             nextStart,
             nextEnd,
             detailTrendMetricMode,
             undefined,
             pkgFilters,
+            packageRequest.current.signal,
           );
         } else {
           const req = scopeSeriesRequest;
@@ -938,30 +1015,36 @@ export default function WpMonitorPage() {
   }, [parseQuery, parseSearchOpen]);
 
   // 过滤切换或 parse lane 可见节点变化时，scope 趋势图同步刷新
-  const filteredScopeSignature = useMemo(
-    () =>
-      filteredParses
-        .map((pkg) => {
-          const logs = filterLogsByMode(pkg.logs, parseFilter)
-            .map((log) => log.name)
-            .join(",");
-          return `${pkg.package_name}:${logs}`;
-        })
-        .join("|"),
-    [filteredParses, parseFilter],
-  );
+  const packageFilters = useMemo(() => filteredParses.map((pkg) => ({
+    packageName: pkg.package_name,
+    ruleNames: filterLogsByMode(pkg.logs, parseFilter).map((log) => log.name),
+  })), [filteredParses, parseFilter]);
+  const filteredScopeSignature = useMemo(() => packageSignature(packageFilters), [packageFilters]);
   const requestedRules = useRef<string | undefined>(undefined);
-  // 指标切换已由 switchDetailTrendMetricMode 请求一次，此处只响应解析筛选变化。
+  const previousQuery = useRef(parseQuery);
+  const runPackageSearch = useEffectEvent((seq: number) => {
+    // 输入期间若已点击节点、切换指标或关闭抽屉，不再覆盖新的操作。
+    if (seq !== detailRequestSeqRef.current || scopeModeRef.current !== "package") return;
+    void openParseScope(false);
+  });
   useEffect(() => {
+    const typing = previousQuery.current !== parseQuery && Boolean(parseQuery.trim());
+    previousQuery.current = parseQuery;
     if (activeTab !== "pipeline" || userTimeChangeRef.current || !snapshot || detailViewMode !== "scope") return;
     if (scopeModeRef.current === "package") {
+      if (requestedRules.current === filteredScopeSignature) return;
+      if (typing) {
+        const seq = detailRequestSeqRef.current;
+        const timer = window.setTimeout(() => runPackageSearch(seq), 300);
+        return () => window.clearTimeout(timer);
+      }
       void openParseScope(false);
     } else if (scopeSeriesRequest?.scope === "parse" && scopeSeriesRequest.packageName) {
       const rules = selectedRuleNames(snapshot, scopeSeriesRequest.packageName, parseFilter);
       if (requestedRules.current === JSON.stringify(rules)) return;
       void openParseTimeseries("parse", selectedNode, detailNodePill ?? "", scopeSeriesRequest.packageName, undefined, false);
     }
-  }, [filteredScopeSignature]);
+  }, [filteredScopeSignature, parseQuery, parseFilter, activeTab]);
 
   useEffect(() => {
     scopeSeriesColorMapRef.current.clear();
@@ -1034,10 +1117,17 @@ export default function WpMonitorPage() {
   }
 
   async function loadMissedLogs(resetPage = true, ms = missSource) {
+    if (ms !== missSourceRef.current) return false;
+    cancelMissRequest();
+    const seq = missSeq.current;
+    const controller = new AbortController();
+    missRequest.current = controller;
+    const current = () => seq === missSeq.current && ms === missSourceRef.current;
     try {
       setMissLogsLoading(true);
       setMissLogsError("");
-      const data = await fetchMissedLogs(ms);
+      const data = await fetchMissedLogs(ms, controller.signal);
+      if (!current()) return false;
       setMissLogs(data.items);
       setMissTotal(data.total ?? data.items.length);
       setSnapshot((prev) =>
@@ -1061,23 +1151,34 @@ export default function WpMonitorPage() {
       }
       return true;
     } catch (err) {
+      if (!current()) return false;
       setMissLogs([]);
       setMissTotal(0);
       setMissLogsError((err as Error).message || t("monitor.error.missedLogsFetchFailed"));
       return false;
     } finally {
-      setMissLogsLoading(false);
+      if (current()) {
+        missRequest.current = null;
+        setMissLogsLoading(false);
+      }
     }
   }
 
-  async function handleMissSourceChange(val: "vlog" | "file") {
+  // 切换和后端配置回退共用入口，旧来源的日志不能继续显示或覆盖新数据。
+  function selectMissSource(val: "vlog" | "file") {
+    cancelMissRequest();
+    missSourceRef.current = val;
     setMissSource(val);
     localStorage.setItem("missSource", val);
-    // 重新加载 snapshot（更新 miss count）和 miss 日志
+    setMissLogs([]);
+    setMissTotal(0);
+    setMissLogsError("");
+    if (isMissSelected) void loadMissedLogs(true, val);
+  }
+
+  async function handleMissSourceChange(val: "vlog" | "file") {
+    selectMissSource(val);
     await loadSnapshot(startTime, endTime, val);
-    if (isMissSelected) {
-      await loadMissedLogs(true, val);
-    }
   }
 
   async function onExportMissed() {
@@ -1102,7 +1203,9 @@ export default function WpMonitorPage() {
       );
       URL.revokeObjectURL(url);
     } catch (err) {
-      setMissLogsError((err as Error).message || t("monitor.error.missedLogsExportFailed"));
+      if (missSourceRef.current === missSource) {
+        setMissLogsError((err as Error).message || t("monitor.error.missedLogsExportFailed"));
+      }
     } finally {
       setMissExporting(false);
     }
@@ -1116,11 +1219,14 @@ export default function WpMonitorPage() {
       okButtonProps: { danger: true },
       onOk: async () => {
         try {
+          const detailSeq = detailRequestSeqRef.current;
           setMissClearing(true);
           await clearMissedLogs(missSource);
           message.success(t("monitor.miss.clearSuccess"));
+          if (missSourceRef.current !== missSource || detailSeq !== detailRequestSeqRef.current) return;
+          const seq = missSeq.current;
           await loadSnapshot();
-          if (isMissSelected) {
+          if (isMissSelected && seq === missSeq.current) {
             await loadMissedLogs(true);
           }
         } catch (err) {
@@ -1146,7 +1252,7 @@ export default function WpMonitorPage() {
     metricMode: DetailTrendMetricMode,
     showLoading = true,
   ): Promise<boolean> {
-    const seq = ++detailRequestSeqRef.current;
+    const seq = beginDetailRequest();
     setDetailViewMode("node");
     setDetailNodePill(resolveNodePillById(nodeId));
     setHiddenScopeSeriesNames([]);
@@ -1177,27 +1283,10 @@ export default function WpMonitorPage() {
         detailRange.end,
         metricMode,
       );
-      if (isMissNode) {
-        setMissLogsLoading(true);
-        const [detailResp, seriesResp, missedResp] = await Promise.all([
-          detailPromise,
-          seriesPromise,
-          fetchMissedLogs(missSource),
-        ]);
-        if (detailRequestSeqRef.current !== seq) return false;
-        setMissLogs(missedResp.items);
-        setMissTotal(missedResp.total ?? missedResp.items.length);
-        setMissPage(1);
-        setMissLogsError("");
-        setMissLogsLoading(false);
-        setDetail(detailResp.data);
-        setDetailNodePill(normalizeNodePill(detailResp.data.name));
-        setSeries(seriesResp.data);
-        return true;
-      }
       const [detailResp, seriesResp] = await Promise.all([
         detailPromise,
         seriesPromise,
+        isMissNode ? loadMissedLogs(true) : undefined,
       ]);
       if (detailRequestSeqRef.current !== seq) return false;
       setDetail(detailResp.data);
@@ -1206,11 +1295,6 @@ export default function WpMonitorPage() {
       return true;
     } catch (err) {
       if (detailRequestSeqRef.current !== seq) return false;
-      if (isMissNode) {
-        setMissLogs([]);
-        setMissLogsError((err as Error).message || t("monitor.error.missedLogsFetchFailed"));
-        setMissLogsLoading(false);
-      }
       setDrawerError((err as Error).message || t("monitor.error.nodeDetailFetchFailed"));
       return false;
     } finally {
@@ -1247,7 +1331,7 @@ export default function WpMonitorPage() {
     sinkGroup?: string,
     showLoading = true,
   ): Promise<boolean> {
-    const seq = ++detailRequestSeqRef.current;
+    const seq = beginDetailRequest();
     pipelineLoad.current.scope += 1;
     scopeModeRef.current = "log";
     setDetailViewMode("scope");
@@ -1297,7 +1381,7 @@ export default function WpMonitorPage() {
     metricMode: DetailTrendMetricMode,
     showLoading = true,
   ): Promise<boolean> {
-    const seq = ++detailRequestSeqRef.current;
+    const seq = beginDetailRequest();
     pipelineLoad.current.scope += 1;
     scopeModeRef.current = "package";
     setDetailViewMode("scope");
@@ -1310,32 +1394,32 @@ export default function WpMonitorPage() {
     setDetailEndTime(range.end);
     if (showLoading) setDrawerLoading(true);
     setDrawerError("");
+    requestedRules.current = filteredScopeSignature;
+    const controller = new AbortController();
+    packageRequest.current = controller;
     try {
-      if (filteredParses.length === 0) {
-        if (detailRequestSeqRef.current !== seq) return false;
+      if (packageFilters.length === 0) {
         setParseSeriesList([]);
         return true;
       } else {
-        const pkgFilters = filteredParses.map((pkg) => ({
-          packageName: pkg.package_name,
-          ruleNames: filterLogsByMode(pkg.logs, parseFilter).map((log) => log.name),
-        }));
         const timeseriesResp = await fetchPackagesTimeSeries(
           range.start,
           range.end,
           metricMode,
           undefined,
-          pkgFilters,
+          packageFilters,
+          controller.signal,
         );
-        if (detailRequestSeqRef.current !== seq) return false;
+        if (controller.signal.aborted || detailRequestSeqRef.current !== seq) return false;
         setParseSeriesList(timeseriesResp.data ?? []);
         return true;
       }
     } catch (err) {
-      if (detailRequestSeqRef.current !== seq) return false;
+      if (controller.signal.aborted || detailRequestSeqRef.current !== seq) return false;
       setDrawerError((err as Error).message || t("monitor.error.parseTimeseriesFetchFailed"));
       return false;
     } finally {
+      if (packageRequest.current === controller) packageRequest.current = null;
       pipelineLoad.current.scope -= 1;
       if (detailRequestSeqRef.current !== seq) return false;
       setDrawerLoading(false);
@@ -1415,34 +1499,30 @@ export default function WpMonitorPage() {
     );
   }
 
-  async function applyTimeRange(nextStart: string, nextEnd: string) {
+  async function applyTimeRange(nextStart: string, nextEnd: string, key: TimeRangeKey) {
     if (new Date(nextStart).getTime() >= new Date(nextEnd).getTime()) {
       setError(t("monitor.error.invalidTimeRange"));
-      return false;
+      resetTimeDraft();
+      return;
     }
     setError("");
     setIsTimeDraftDirty(false);
     setIsRangePickerOpen(false);
     if (activeTab === "engine") {
       engineRangeChanged.current = true;
+      setActiveRangeKey(key);
       setStartTime(nextStart);
       setEndTime(nextEnd);
     } else {
       // 快照成功后再提交时间范围，避免包趋势与快照同时扫描整周数据。
-      await loadSnapshot(nextStart, nextEnd, missSource, true);
+      await loadSnapshot(nextStart, nextEnd, missSource, true, key);
     }
-    return true;
   }
 
   async function onPickRange(key: QuickRangeKey) {
     const range = buildQuickRange(key);
     if (!range) return;
-    setActiveRangeKey(key);
-    setDraftStart(new Date(range.start));
-    setDraftEnd(new Date(range.end));
-    setIsTimeDraftDirty(false);
-    setIsRangePickerOpen(false);
-    await applyTimeRange(range.start, range.end);
+    await applyTimeRange(range.start, range.end, key);
   }
 
   async function onApplyTime(dates?: [Dayjs | null, Dayjs | null]) {
@@ -1454,10 +1534,7 @@ export default function WpMonitorPage() {
     }
     const nextStart = effectiveStart.toISOString();
     const nextEnd = effectiveEnd.toISOString();
-    setActiveRangeKey("custom");
-    setIsRangePickerOpen(false);
-    const ok = await applyTimeRange(nextStart, nextEnd);
-    if (!ok) return;
+    await applyTimeRange(nextStart, nextEnd, "custom");
   }
 
   function onAbsoluteRangeOpenChange(open: boolean) {
@@ -1494,6 +1571,7 @@ export default function WpMonitorPage() {
   }
 
   async function onSelectParsePackage(packageId: string, packageName: string) {
+    setParsePage(1);
     setParseQuery(packageName);
     setParseSearchOpen(false);
     setParseSearchTargetPkgIds([packageId]);
@@ -1511,6 +1589,7 @@ export default function WpMonitorPage() {
     packageName: string,
     logName: string,
   ) {
+    setParsePage(1);
     setParseQuery(`${packageName} / ${logName}`);
     setParseSearchOpen(false);
     setParseSearchTargetPkgIds([packageId]);
@@ -1626,6 +1705,7 @@ export default function WpMonitorPage() {
             onChange={(k) => {
               setActiveTab(k as 'pipeline' | 'engine');
               if (k === "engine") {
+                setPendingRange(null);
                 invalidateTopology();
               } else if (engineRangeChanged.current || !snapshotRef.current) {
                 engineRangeChanged.current = false;
@@ -1646,6 +1726,7 @@ export default function WpMonitorPage() {
               <Button
                 key={range.key}
                 size="small"
+                loading={pendingRange?.key === range.key}
                 type={activeRangeKey === range.key ? "primary" : "default"}
                 onClick={() => void onPickRange(range.key)}
               >
@@ -1685,15 +1766,19 @@ export default function WpMonitorPage() {
             placeholder={[t("monitor.toolbar.startTime"), t("monitor.toolbar.endTime")]}
             onOk={(dates) => void onApplyTime(dates as [Dayjs | null, Dayjs | null])}
           />
-          <span className="wd-chip wd-refresh-chip">
+          <span
+            className={`wd-chip wd-refresh-chip${longRange ? " is-paused" : ""}`}
+            title={longRange ? t("monitor.toolbar.longRangePaused") : undefined}
+          >
             <span className="wd-time-field-label">{t("monitor.toolbar.autoRefresh")}</span>
             <span
-              className={`refresh-live-dot ${autoRefreshEnabled ? "on" : "off"} ${refreshSpin ? "spin" : ""}`}
+              className={`refresh-live-dot ${autoRefreshEnabled ? "on" : "off"} ${autoRefreshEnabled && refreshSpin ? "spin" : ""}`}
               aria-hidden="true"
             />
             <InputNumber
               size="small"
               className="refresh-interval-input"
+              disabled={longRange}
               min={0}
               value={Number(refreshIntervalInput)}
               onChange={(value) => onRefreshIntervalChange(String(value ?? 0))}
@@ -1830,6 +1915,7 @@ export default function WpMonitorPage() {
                         className="parse-search-input"
                         value={parseQuery}
                         onChange={(event) => {
+                          setParsePage(1);
                           setParseQuery(event.target.value);
                           setParseSearchOpen(true);
                           if (!event.target.value) setParseSearchTargetPkgIds(null);
@@ -2259,7 +2345,7 @@ export default function WpMonitorPage() {
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>{t("monitor.detail.realtimeRefresh")}</Typography.Text>
                 <Switch
                   size="small"
-                  checked={detailTrendAutoRefresh}
+                  checked={autoRefreshEnabled && detailTrendAutoRefresh}
                   onChange={setDetailTrendAutoRefresh}
                   disabled={!autoRefreshEnabled || isTimeSelectionPending}
                 />
@@ -2275,6 +2361,8 @@ export default function WpMonitorPage() {
             <button
               className="drawer-close"
               onClick={() => {
+                beginDetailRequest();
+                setDrawerLoading(false);
                 setDetailFullscreen(false);
                 setSelectedNode("");
                 setParseSeriesList(null);

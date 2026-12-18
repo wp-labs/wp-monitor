@@ -305,6 +305,9 @@ body::before {
 
 /* ===== Refresh Controls ===== */
 .wd-refresh-chip { display: inline-flex; align-items: center; gap: 6px; }
+/* 长时间范围保留刷新间隔，切回短范围时沿用原值。 */
+.wd-refresh-chip.is-paused { filter: grayscale(1); opacity: 0.72; }
+.wd-refresh-chip.is-paused .refresh-live-dot { background: #909090; animation: none; }
 .refresh-live-dot {
   width: 7px;
   height: 7px;

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { clampPage } from './flowHelpers';
 import { useTranslation } from 'react-i18next';
 import { useTheme } from '@/context/ThemeContext';
 import TimeSeriesChart from '@/views/components/monitor/TimeSeriesChart';
@@ -140,6 +141,16 @@ interface PageState {
   sortDir: SortDir;
 }
 
+function useTablePage(total: number, requested: number, setPs: React.Dispatch<React.SetStateAction<PageState>>) {
+  const page = clampPage(requested, Math.ceil(total / PAGE_SIZE));
+  useEffect(() => {
+    if (page !== requested) {
+      setPs(prev => prev.page === requested ? { ...prev, page } : prev);
+    }
+  }, [page, requested, setPs]);
+  return page;
+}
+
 function sortItems<T>(items: T[], by: string, dir: SortDir, getter: (item: T, field: string) => string | number): T[] {
   return [...items].sort((a, b) => {
     let va = getter(a, by);
@@ -219,6 +230,7 @@ function SourceTable({ sources, timeRange }: { sources: WfSourceItem[]; timeRang
   const [search, setSearch] = useState('');
   const [mode, setMode] = useState<'active' | 'quiet'>('active');
   const [groupBy, setGroupBy] = useState<'source' | 'machine'>('source');
+  const [machineFailed, setMachineFailed] = useState(false);
   const [machineData, setMachineData] = useState<WfSourceMachineItem[] | null>(null);
   const [machineLoading, setMachineLoading] = useState(false);
   const machineGenRef = useRef(0);
@@ -230,11 +242,15 @@ function SourceTable({ sources, timeRange }: { sources: WfSourceItem[]; timeRang
       if (!machineData) setMachineLoading(true);
       fetchWfSourceMachines(timeRange.start, timeRange.end).then((r) => {
         if (gen >= machineGenRef.current) {
+          setMachineFailed(false);
           setMachineData(r.data);
           setMachineLoading(false);
         }
       }).catch(() => {
-        if (gen >= machineGenRef.current) setMachineLoading(false);
+        if (gen === machineGenRef.current) {
+          setMachineFailed(true);
+          setMachineLoading(false);
+        }
       });
     }
   }, [groupBy, timeRange.start, timeRange.end]);
@@ -267,10 +283,11 @@ function SourceTable({ sources, timeRange }: { sources: WfSourceItem[]; timeRang
   }, [machineData, mode, ps]);
 
   const total = groupBy === 'machine' ? macFiltered.length : srcFiltered.length;
+  const page = useTablePage(total, ps.page, setPs);
   const pageItems =
     groupBy === 'machine'
-      ? macFiltered.slice((ps.page - 1) * PAGE_SIZE, ps.page * PAGE_SIZE)
-      : srcFiltered.slice((ps.page - 1) * PAGE_SIZE, ps.page * PAGE_SIZE);
+      ? macFiltered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+      : srcFiltered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
   const pad = PAGE_SIZE - pageItems.length;
 
@@ -326,6 +343,9 @@ function SourceTable({ sources, timeRange }: { sources: WfSourceItem[]; timeRang
           />
         </span>
       </div>
+      {groupBy === 'machine' && machineFailed && (
+        <div role="status" className="wf-error-banner">{t('monitor.wf.error.partialRefresh')}</div>
+      )}
       <div className="panel-body">
         {machineLoading ? (
           <div style={{ padding: 12, color: 'var(--wf-text-dim)', fontSize: 12 }}>{t('monitor.wf.loading')}</div>
@@ -393,7 +413,7 @@ function SourceTable({ sources, timeRange }: { sources: WfSourceItem[]; timeRang
         )}
       </div>
       <Pagination
-        page={ps.page}
+        page={page}
         total={total}
         onChange={(p) => setPs((prev) => ({ ...prev, page: p }))}
       />
@@ -425,7 +445,8 @@ function WindowTable({ windows }: { windows: WfWindowItem[] }) {
   }, [windows, mode, search, ps]);
 
   const total = filtered.length;
-  const pageItems = filtered.slice((ps.page - 1) * PAGE_SIZE, ps.page * PAGE_SIZE);
+  const page = useTablePage(total, ps.page, setPs);
+  const pageItems = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
   const pad = PAGE_SIZE - pageItems.length;
 
   const handleSort = (field: string) => {
@@ -498,7 +519,7 @@ function WindowTable({ windows }: { windows: WfWindowItem[] }) {
           </tbody>
         </table>
       </div>
-      <Pagination page={ps.page} total={total} onChange={(p) => setPs((prev) => ({ ...prev, page: p }))} />
+      <Pagination page={page} total={total} onChange={(p) => setPs((prev) => ({ ...prev, page: p }))} />
     </div>
   );
 }
@@ -684,6 +705,7 @@ function AlertTable({ rules, timeRange }: { rules: WfRuleItem[]; timeRange: { st
   const [search, setSearch] = useState('');
   const [mode, setMode] = useState<'active' | 'quiet'>('active');
   const [groupBy, setGroupBy] = useState<'rule' | 'machine'>('rule');
+  const [machineFailed, setMachineFailed] = useState(false);
   const [machineData, setMachineData] = useState<WfRuleMachineItem[] | null>(null);
   const [hoverRule, setHoverRule] = useState<string | null>(null);
   const [hoverTrigger, setHoverTrigger] = useState<HTMLElement | null>(null);
@@ -709,8 +731,12 @@ function AlertTable({ rules, timeRange }: { rules: WfRuleItem[]; timeRange: { st
     if (groupBy === 'machine') {
       const gen = ++alertMachineGenRef.current;
       fetchWfRuleMachines(timeRange.start, timeRange.end).then((r) => {
-        if (gen >= alertMachineGenRef.current) setMachineData(r.data);
-      }).catch(() => {});
+        if (gen !== alertMachineGenRef.current) return;
+        setMachineFailed(false);
+        setMachineData(r.data);
+      }).catch(() => {
+        if (gen === alertMachineGenRef.current) setMachineFailed(true);
+      });
     }
   }, [groupBy, timeRange.start, timeRange.end]);
 
@@ -741,10 +767,11 @@ function AlertTable({ rules, timeRange }: { rules: WfRuleItem[]; timeRange: { st
   }, [machineData, mode, ps]);
 
   const total = groupBy === 'machine' ? macFiltered.length : ruleFiltered.length;
+  const page = useTablePage(total, ps.page, setPs);
   const pageItems =
     groupBy === 'machine'
-      ? macFiltered.slice((ps.page - 1) * PAGE_SIZE, ps.page * PAGE_SIZE)
-      : ruleFiltered.slice((ps.page - 1) * PAGE_SIZE, ps.page * PAGE_SIZE);
+      ? macFiltered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+      : ruleFiltered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
   const pad = PAGE_SIZE - pageItems.length;
 
   const handleSort = (field: string) => {
@@ -779,6 +806,9 @@ function AlertTable({ rules, timeRange }: { rules: WfRuleItem[]; timeRange: { st
           />
         </span>
       </div>
+      {groupBy === 'machine' && machineFailed && (
+        <div role="status" className="wf-error-banner">{t('monitor.wf.error.partialRefresh')}</div>
+      )}
       <div className="panel-body">
         <table>
           <thead onClick={(e) => {
@@ -858,7 +888,7 @@ function AlertTable({ rules, timeRange }: { rules: WfRuleItem[]; timeRange: { st
           </tbody>
         </table>
       </div>
-      <Pagination page={ps.page} total={total} onChange={(p) => setPs((prev) => ({ ...prev, page: p }))} />
+      <Pagination page={page} total={total} onChange={(p) => setPs((prev) => ({ ...prev, page: p }))} />
 
       {/* global popover positioned relative to trigger */}
       {hoverRule && hoverTrigger && (() => {
@@ -1005,7 +1035,14 @@ export default function WfMonitor({ resolveRange, refreshIntervalSec }: {
   const [sources, setSources] = useState<WfSourceItem[]>([]);
   const [windows, setWindows] = useState<WfWindowItem[]>([]);
   const [rules, setRules] = useState<WfRuleItem[]>([]);
-  const [fetchError, setFetchError] = useState('');
+  // 各请求独立恢复，刷新期间保留上一次的提示和数据。
+  const [snapshotErrors, setSnapshotErrors] = useState(0);
+  const [chartErrors, setChartErrors] = useState({ throughput: false, window: false, alerts: false });
+  const fetchError = snapshotErrors === 4
+    ? t('monitor.wf.error.fetchFailed')
+    : snapshotErrors || Object.values(chartErrors).some(Boolean)
+      ? t('monitor.wf.error.partialRefresh')
+      : '';
 
   const [throughputGroupBy] = useState<'source' | 'machine'>('source');
   const [throughputSeries, setThroughputSeries] = useState<NodeTimeSeries[]>([]);
@@ -1052,10 +1089,11 @@ export default function WfMonitor({ resolveRange, refreshIntervalSec }: {
         ? await fetchWfTimeseriesWindows(start, end, metric)
         : await fetchWfTimeseriesAlerts(start, end, alertGroupBy, metric);
       if (!current()) return;
+      setChartErrors(prev => ({ ...prev, [kind]: false }));
       if (kind === 'window') setWindowSeries(response.data);
       else setAlertSeries(response.data);
     } catch {
-      if (current()) setFetchError(t('monitor.wf.error.fetchFailed'));
+      if (current()) setChartErrors(prev => ({ ...prev, [kind]: true }));
     }
   }
 
@@ -1101,7 +1139,7 @@ export default function WfMonitor({ resolveRange, refreshIntervalSec }: {
     const { start: s, end: e } = resolveRange();
     preparing.current = true;
     setTimeRange({ start: s, end: e });
-    setFetchError('');
+
 
     // 阶段 1：快照数据独立请求，每个到达即渲染，pipeline 最先到达则最快展示页面框架
     let phase1Errors = 0;
@@ -1114,9 +1152,9 @@ export default function WfMonitor({ resolveRange, refreshIntervalSec }: {
     if (gen !== loadGenRef.current) return;
 
     preparing.current = false;
+    setSnapshotErrors(phase1Errors);
     if (phase1Errors === 4) {
       setTimeseriesLoading(false);
-      setFetchError(t('monitor.wf.error.fetchFailed'));
       return;
     }
 
@@ -1128,6 +1166,7 @@ export default function WfMonitor({ resolveRange, refreshIntervalSec }: {
       loadChart('alerts', s, e),
     ]);
     if (gen !== loadGenRef.current) return;
+    setChartErrors(prev => ({ ...prev, throughput: throughput.status === 'rejected' }));
     if (throughput.status === 'fulfilled') setThroughputSeries(throughput.value.data);
     setTimeseriesLoading(false);
   }
@@ -1197,7 +1236,7 @@ export default function WfMonitor({ resolveRange, refreshIntervalSec }: {
   return (
     <div className="main">
       {fetchError && (
-        <div className="wf-error-banner">{fetchError}</div>
+        <div role="status" className="wf-error-banner">{fetchError}</div>
       )}
       <PipelineStages pipeline={pipeline} />
 

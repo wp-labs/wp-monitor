@@ -4,6 +4,11 @@ import type {
   NodeMetricsItem,
 } from '@/types/monitor';
 
+// 数据减少时退到最后一个有效页，空列表保留第一页。
+export function clampPage(page: number, totalPages: number) {
+  return Math.max(1, Math.min(page, totalPages));
+}
+
 export function applyMetricsToSnapshot(
   snapshot: LayerSnapshot,
   items: NodeMetricsItem[],

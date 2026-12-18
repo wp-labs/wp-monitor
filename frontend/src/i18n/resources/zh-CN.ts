@@ -36,6 +36,7 @@ export const zhCN = {
       absoluteTime: '绝对时间',
       startTime: '开始时间',
       endTime: '结束时间',
+      longRangePaused: '时间范围超过 24 小时，已暂停自动刷新',
       autoRefresh: '自动刷新',
       refreshOff: '关闭',
       refreshEvery: '{{value}}',
@@ -198,11 +199,13 @@ export const zhCN = {
       loading: '加载中...',
       totalRecords: '共 {{total}} 条',
       error: {
+        partialRefresh: '部分数据刷新失败，当前显示的数据可能已过期。',
         fetchFailed: 'wfusion 数据获取失败，请检查后端服务或网络连接',
       },
     },
     error: {
       refreshFailed: '刷新失败，上次更新于 {{time}}',
+      rangeChangeFailed: '时间范围切换失败，仍显示{{range}}的数据。',
       invalidTimeRange: '开始时间必须早于结束时间',
       invalidTimeFormat: '时间格式无效',
       nodeDetailFetchFailed: '节点详情获取失败',

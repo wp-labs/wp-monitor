@@ -123,6 +123,20 @@ export default function TimeSeriesChart({
   const legendSelectedRef = useRef<Record<string, boolean> | null>(null);
   const initedRef = useRef(false);
   const isMulti = Boolean(multiSeries && multiSeries.length > 0);
+  // 用排序后的名字集判断「换了一批序列」；忽略接口返回顺序，避免定时刷新时误触发整表重绘闪烁。
+  const seriesIdentity = useMemo(() => {
+    if (!isMulti) return title;
+    return (multiSeries ?? [])
+      .map((seriesItem) => seriesItem.name)
+      .slice()
+      .sort()
+      .join('\0');
+  }, [isMulti, multiSeries, title]);
+  const lastSeriesIdentityRef = useRef(seriesIdentity);
+  if (lastSeriesIdentityRef.current !== seriesIdentity) {
+    lastSeriesIdentityRef.current = seriesIdentity;
+    legendSelectedRef.current = null;
+  }
 
   const normalizedPoints = useMemo(
     () => trimBoundaryNullPoints(points),
@@ -294,20 +308,10 @@ export default function TimeSeriesChart({
         fontSize: Number.parseInt(legendFontSize || '12', 10),
         fontFamily: 'var(--font-mono)',
       },
-      ...(legendSelectedRef.current
-        ? {
-            selected: (() => {
-              const merged: Record<string, boolean> = { ...legendSelectedRef.current };
-              for (const s of seriesOption) {
-                const name = s.name;
-                if (name != null && !(name in merged)) {
-                  merged[name] = true;
-                }
-              }
-              return merged;
-            })(),
-          }
-        : {}),
+      // ECharts 会合并旧的 selected，序列变化时必须显式恢复勾选。
+      selected: Object.fromEntries(seriesOption.map(({ name }) => [
+        String(name), legendSelectedRef.current?.[String(name)] ?? true,
+      ])),
     },
     tooltip: {
       trigger: 'axis',
@@ -450,14 +454,11 @@ export default function TimeSeriesChart({
     if (!initedRef.current) {
       instanceRef.current.setOption(options, true);
       initedRef.current = true;
-    } else {
-      instanceRef.current.setOption(options, false);
+      return;
     }
+    // 只替换 series：既避免粘旧数据成 0 线，也不在刷新时整表重挂。
+    instanceRef.current.setOption(options, { replaceMerge: ['series'] });
   }, [options]);
-
-  useEffect(() => {
-    return () => { initedRef.current = false; };
-  }, []);
 
   useEffect(() => {
     if (!instanceRef.current) return;

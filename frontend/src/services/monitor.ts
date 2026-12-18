@@ -39,8 +39,8 @@ function normalizeMaxDataPoints(maxDataPoints?: number) {
 }
 
 /** 统一请求：成功返回 ApiResp<T>，失败抛出 ApiError（含 code/message/hints） */
-async function requestJson<T>(url: string, method: string = 'GET') {
-  const resp = await fetch(url, { method });
+async function requestJson<T>(url: string, method: string = 'GET', signal?: AbortSignal) {
+  const resp = await fetch(url, { method, signal });
   if (!resp.ok) {
     const contentType = resp.headers.get('content-type') || '';
     const isJson = contentType.includes('application/json');
@@ -74,9 +74,10 @@ function mergeTimePoints(groups: Array<{ ts: string; value: number }[]>) {
 }
 
 /** 统一 POST 请求：成功返回 ApiResp<T>，失败抛出 ApiError */
-async function requestPostJson<T>(url: string, body: unknown) {
+async function requestPostJson<T>(url: string, body: unknown, signal?: AbortSignal) {
   const resp = await fetch(url, {
     method: "POST",
+    signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -100,6 +101,7 @@ async function requestNodeTimeSeriesOnce(
   endTime: string,
   metricMode: TimeSeriesMetricMode,
   maxDataPoints?: number,
+  signal?: AbortSignal,
 ) {
   const { start: normalizedStart, end: normalizedEnd } = normalizeTimeRange(
     startTime,
@@ -107,7 +109,7 @@ async function requestNodeTimeSeriesOnce(
   );
   const safeMaxDataPoints = normalizeMaxDataPoints(maxDataPoints);
   const url = `/api/v1/wp-monitor/nodes/${encodeURIComponent(nodeId)}/timeseries?start_time=${encodeURIComponent(normalizedStart)}&end_time=${encodeURIComponent(normalizedEnd)}&metric_mode=${encodeURIComponent(metricMode)}${safeMaxDataPoints ? `&max_data_points=${safeMaxDataPoints}` : ""}`;
-  return requestJson<NodeTimeSeries>(url);
+  return requestJson<NodeTimeSeries>(url, 'GET', signal);
 }
 
 export async function fetchParseTimeSeries(
@@ -145,6 +147,7 @@ export async function fetchPackagesTimeSeries(
   metricMode: TimeSeriesMetricMode = "rate",
   maxDataPoints?: number,
   filters?: Array<{ packageName: string; ruleNames: string[] }>,
+  signal?: AbortSignal,
 ) {
   const { start: normalizedStart, end: normalizedEnd } = normalizeTimeRange(startTime, endTime);
   const safeMaxDataPoints = normalizeMaxDataPoints(maxDataPoints);
@@ -158,17 +161,17 @@ export async function fetchPackagesTimeSeries(
     })),
   };
   if (safeMaxDataPoints) body.max_data_points = safeMaxDataPoints;
-  return requestPostJson<NodeTimeSeries[]>("/api/v1/wp-monitor/packages/timeseries", body);
+  return requestPostJson<NodeTimeSeries[]>("/api/v1/wp-monitor/packages/timeseries", body, signal);
 }
 
-export async function fetchSnapshot(startTime?: string, endTime?: string, missSource?: string) {
+export async function fetchSnapshot(startTime?: string, endTime?: string, missSource?: string, signal?: AbortSignal) {
   const start = normalizeIsoToSecondBoundary(startTime ?? isoMinutesAgo(15));
   const end = normalizeIsoToSecondBoundary(endTime ?? new Date().toISOString());
   let url = `/api/v1/wp-monitor/layers/snapshot?start_time=${encodeURIComponent(start)}&end_time=${encodeURIComponent(end)}`;
   if (missSource) {
     url += `&miss_source=${encodeURIComponent(missSource)}`;
   }
-  const data = await requestJson<LayerSnapshot>(url);
+  const data = await requestJson<LayerSnapshot>(url, 'GET', signal);
   return data.data;
 }
 
@@ -213,6 +216,7 @@ export async function fetchNodeDetail(
   startTime: string,
   endTime: string,
   missSource?: string,
+  signal?: AbortSignal,
 ) {
   const { start: normalizedStart, end: normalizedEnd } = normalizeTimeRange(
     startTime,
@@ -222,7 +226,7 @@ export async function fetchNodeDetail(
   if (missSource) {
     url += `&miss_source=${encodeURIComponent(missSource)}`;
   }
-  return requestJson<NodeDetail>(url);
+  return requestJson<NodeDetail>(url, 'GET', signal);
 }
 
 export async function fetchNodeTimeSeries(
@@ -231,6 +235,7 @@ export async function fetchNodeTimeSeries(
   endTime: string,
   metricMode: TimeSeriesMetricMode = "rate",
   maxDataPoints?: number,
+  signal?: AbortSignal,
 ) {
   const { start: normalizedStart, end: normalizedEnd } = normalizeTimeRange(
     startTime,
@@ -244,8 +249,10 @@ export async function fetchNodeTimeSeries(
       normalizedEnd,
       metricMode,
       safeMaxDataPoints,
+      signal,
     );
   } catch (err) {
+    if (signal?.aborted) throw err;
     const startMs = new Date(normalizedStart).getTime();
     const endMs = new Date(normalizedEnd).getTime();
     const durationMs = endMs - startMs;
@@ -275,6 +282,7 @@ export async function fetchNodeTimeSeries(
         new Date(chunkEndMs).toISOString(),
         metricMode,
         perChunkPoints,
+        signal,
       );
       chunks.push(chunkResp.data);
     }
@@ -295,12 +303,12 @@ export async function fetchNodeTimeSeries(
   }
 }
 
-export async function fetchMissedLogs(source?: string) {
+export async function fetchMissedLogs(source?: string, signal?: AbortSignal) {
   let url = `/api/v1/wp-monitor/vlog/missed?query=${encodeURIComponent("wp_stage:miss")}`;
   if (source) {
     url += `&source=${encodeURIComponent(source)}`;
   }
-  const data = await requestJson<MissedLogsPage>(url);
+  const data = await requestJson<MissedLogsPage>(url, 'GET', signal);
   return data.data;
 }
 

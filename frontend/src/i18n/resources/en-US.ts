@@ -38,6 +38,7 @@ export const enUS = {
       absoluteTime: 'Absolute time',
       startTime: 'Start time',
       endTime: 'End time',
+      longRangePaused: 'Auto refresh is paused for ranges longer than 24 hours',
       autoRefresh: 'Auto refresh',
       refreshOff: 'Off',
       refreshEvery: '{{value}}',
@@ -200,11 +201,13 @@ export const enUS = {
       loading: 'Loading...',
       totalRecords: '{{total}} total',
       error: {
+        partialRefresh: 'Some data failed to refresh. Displayed values may be out of date.',
         fetchFailed: 'Failed to load wfusion data. Check backend service or network.',
       },
     },
     error: {
       refreshFailed: 'Refresh failed. Last updated at {{time}}',
+      rangeChangeFailed: 'Could not change the time range. Still showing data for {{range}}.',
       invalidTimeRange: 'Start time must be earlier than end time',
       invalidTimeFormat: 'Invalid time format',
       nodeDetailFetchFailed: 'Failed to fetch node detail',

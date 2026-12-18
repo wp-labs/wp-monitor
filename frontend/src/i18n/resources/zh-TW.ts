@@ -38,6 +38,7 @@ export const zhTW = {
       absoluteTime: '絕對時間',
       startTime: '開始時間',
       endTime: '結束時間',
+      longRangePaused: '時間範圍超過 24 小時，已暫停自動重新整理',
       autoRefresh: '自動重新整理',
       refreshOff: '關閉',
       refreshEvery: '{{value}}',
@@ -200,11 +201,13 @@ export const zhTW = {
       loading: '載入中...',
       totalRecords: '共 {{total}} 條',
       error: {
+        partialRefresh: '部分資料更新失敗，目前顯示的資料可能已過期。',
         fetchFailed: 'wfusion 資料獲取失敗，請檢查後端服務或網路連線',
       },
     },
     error: {
       refreshFailed: '重新整理失敗，上次更新於 {{time}}',
+      rangeChangeFailed: '時間範圍切換失敗，仍顯示{{range}}的資料。',
       invalidTimeRange: '開始時間必須早於結束時間',
       invalidTimeFormat: '時間格式無效',
       nodeDetailFetchFailed: '節點詳情取得失敗',
