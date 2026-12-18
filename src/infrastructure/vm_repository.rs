@@ -1,4 +1,7 @@
-use super::vm_utils::{align_points_to_grid, ts_to_rfc3339};
+use super::vm_utils::{
+    SliceFoldOp, align_points_to_grid, fold_instant_rows, series_label_key, snapshot_slice_bounds,
+    take_folded_rows, ts_to_rfc3339,
+};
 use crate::domain::layer_metrics::LayerMetrics;
 use crate::domain::model::{
     LogTypeNode, MetricsSnapshot, NodeTimeSeries, ParseNode, SinkGroupNode, SinkLeafNode,
@@ -293,7 +296,7 @@ impl VmHttpRepository {
             .result
             .into_iter()
             .map(|item| VmSeriesValue {
-                metric: item.metric,
+                labels: item.metric,
                 ts: item.value[0].as_f64().unwrap_or(0.0),
                 value: Self::parse_value(item.value[1].as_str().unwrap_or("0.00")),
             })
@@ -360,7 +363,7 @@ impl VmHttpRepository {
             } else {
                 0
             };
-            match row.metric.get("metric").map(String::as_str) {
+            match row.labels.get("metric").map(String::as_str) {
                 Some("today_log_total") => metrics.today_log_total = count,
                 Some("last_minute_increment") => metrics.last_minute_increment = count,
                 Some("today_analyzed_total") => metrics.today_analyzed_total = count,
@@ -433,7 +436,7 @@ impl VmHttpRepository {
             .result
             .into_iter()
             .map(|item| VmRangeSeries {
-                metric: item.metric,
+                labels: item.metric,
                 values: item
                     .values
                     .into_iter()
@@ -460,8 +463,8 @@ impl VmHttpRepository {
         let collected_at = Utc::now().to_rfc3339();
         let mut out = Vec::new();
         for r in count_rows {
-            let source_type = r.metric.get("source_type").cloned().unwrap_or_default();
-            let source_name = r.metric.get("source_name").cloned().unwrap_or_default();
+            let source_type = r.labels.get("source_type").cloned().unwrap_or_default();
+            let source_name = r.labels.get("source_name").cloned().unwrap_or_default();
             out.push(SourceNode {
                 id: format!("source:{}:{}", source_type, source_name),
                 name: format!("{}:{}", source_type, source_name),
@@ -478,8 +481,8 @@ impl VmHttpRepository {
         let collected_at = Utc::now().to_rfc3339();
 
         for r in count_rows {
-            let pkg = r.metric.get("package_name").cloned().unwrap_or_default();
-            let rule = r.metric.get("rule_name").cloned().unwrap_or_default();
+            let pkg = r.labels.get("package_name").cloned().unwrap_or_default();
+            let rule = r.labels.get("rule_name").cloned().unwrap_or_default();
             let log = LogTypeNode {
                 id: format!("log:{}:{}", pkg, rule),
                 name: rule,
@@ -514,10 +517,10 @@ impl VmHttpRepository {
             )
         };
         for mut row in rows {
-            let group = row.metric.remove("sink_group").unwrap_or_default();
+            let group = row.labels.remove("sink_group").unwrap_or_default();
             let (total, sinks) = groups.entry(group.clone()).or_default();
             *total += row.value;
-            if let Some(name) = row.metric.remove("sink_name").filter(|s| !s.is_empty()) {
+            if let Some(name) = row.labels.remove("sink_name").filter(|s| !s.is_empty()) {
                 sinks.push(SinkLeafNode {
                     id: format!("sink:{group}:{name}"),
                     sink_group: group,
@@ -600,19 +603,55 @@ impl VmHttpRepository {
         bounds
     }
 
-    /// 按排序后的 metric 标签合并跨时间片的同一条序列。
+    /// 构造快照计数表达式：`sum by (labels) (increase_pure(selector[window]))`。
+    fn sum_increase_by(labels: &str, selector: &str, window: &str) -> String {
+        format!(
+            r#"sum by ({labels}) ({})"#,
+            Self::counter_increase_expr(selector, window)
+        )
+    }
+
+    /// 按天切片查询并累加；`label_names` 与 `sum by` 维度一致。
+    async fn query_snapshot_counts<F>(
+        &self,
+        slices: &[(i64, i64)],
+        label_names: &[&str],
+        build_query: F,
+    ) -> Result<Vec<VmSeriesValue>, AppError>
+    where
+        F: Fn(&str) -> String,
+    {
+        let mut acc = HashMap::<Vec<(String, String)>, f64>::new();
+        for &(left, right) in slices {
+            let window = format!("{}s", (right - left).max(1));
+            let batch = self.instant_query(&build_query(&window), right).await?;
+            fold_instant_rows(
+                &mut acc,
+                batch.into_iter().map(|row| (row.labels, row.value)),
+                label_names,
+                SliceFoldOp::Sum,
+            );
+        }
+        Ok(take_folded_rows(acc, SliceFoldOp::Sum)
+            .into_iter()
+            .map(|(labels, value)| VmSeriesValue {
+                labels,
+                ts: 0.0,
+                value,
+            })
+            .collect())
+    }
+
+    /// 按业务标签合并跨时间片的同一条序列；忽略返回中的其它标签。
     fn merge_range_series(
         series: &mut Vec<VmRangeSeries>,
         index: &mut HashMap<Vec<(String, String)>, usize>,
         batch: Vec<VmRangeSeries>,
+        label_names: &[&str],
     ) {
         for mut row in batch {
-            let mut key = row
-                .metric
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<Vec<_>>();
-            key.sort_unstable();
+            let key = series_label_key(&row.labels, label_names);
+            row.labels = key.iter().cloned().collect();
             if let Some(&i) = index.get(&key) {
                 series[i].values.append(&mut row.values);
             } else {
@@ -622,36 +661,11 @@ impl VmHttpRepository {
         }
     }
 
-    fn series_to_points(series: &[VmRangeSeries]) -> Vec<TimePoint> {
-        // 选择“最大值最高”的序列，避免多序列场景错误取到全 0 序列。
-        let chosen = series.iter().max_by(|a, b| {
-            let a_max = a
-                .values
-                .iter()
-                .filter_map(|p| p.value)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let b_max = b
-                .values
-                .iter()
-                .filter_map(|p| p.value)
-                .fold(f64::NEG_INFINITY, f64::max);
-            a_max
-                .partial_cmp(&b_max)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.values.len().cmp(&b.values.len()))
-        });
-        chosen
-            .map(|s| {
-                s.values
-                    .iter()
-                    .map(|p| TimePoint {
-                        ts: chrono::DateTime::from_timestamp(p.ts as i64, 0)
-                            .map(|d| d.to_rfc3339())
-                            .unwrap_or_else(|| Utc::now().to_rfc3339()),
-                        value: p.value.map(|v| v.max(0.0)),
-                    })
-                    .collect::<Vec<_>>()
-            })
+    /// 单节点查询已是无标签 `sum(...)`，正常只会有一条序列；取首条转成前端点。
+    fn first_series_to_points(series: &[VmRangeSeries]) -> Vec<TimePoint> {
+        series
+            .first()
+            .map(|s| Self::vm_points_to_time_points(&s.values))
             .unwrap_or_default()
     }
 
@@ -696,7 +710,7 @@ impl VmHttpRepository {
             let query_prom = Self::build_trend_query(&selector, labels, step_secs, metric_mode);
             for &(left, right) in &slices {
                 let batch = self.range_query(&query_prom, left, right, &step).await?;
-                Self::merge_range_series(&mut series, &mut index, batch);
+                Self::merge_range_series(&mut series, &mut index, batch, labels);
             }
         }
         drop(_permit);
@@ -704,7 +718,7 @@ impl VmHttpRepository {
         let fill_value = matches!(&metric_mode, TimeSeriesMetricMode::Count).then_some(0.0);
         let mut out = Vec::with_capacity(series.len());
         for s in series {
-            let node_id = node_id_builder(&s.metric);
+            let node_id = node_id_builder(&s.labels);
             let points = align_points_to_grid(
                 start,
                 end,
@@ -730,78 +744,97 @@ impl VmHttpRepository {
 
 #[async_trait]
 impl VmRepository for VmHttpRepository {
-    /// 三个维度固定同一结束时间，串行执行以降低查询峰值。
+    /// 三个维度按天切片累加后串行执行，降低长窗口 instant 查询峰值。
     async fn fetch_snapshot_data(
         &self,
         query: &TimeRangeQuery,
         filters: Option<Vec<PackageFilter>>,
     ) -> Result<VmSnapshotData, AppError> {
-        let at_start = query.start_time.timestamp();
-        let at_end = query.end_time.timestamp();
+        let Some((at_start, at_end)) = Self::effective_query_range(query) else {
+            debug!(
+                start_time = %query.start_time,
+                end_time = %query.end_time,
+                safe_lag_secs = Self::SAFE_LAG_SECS,
+                "vm_repository.snapshot.empty_due_to_realtime_boundary"
+            );
+            return Ok(VmSnapshotData {
+                sources: Vec::new(),
+                parses: Vec::new(),
+                sinks: Vec::new(),
+                sys_metrics: SysMetrics {
+                    cpu_usage_pct: 0.0,
+                    memory_used_mb: 0,
+                },
+            });
+        };
         let window_secs = (at_end - at_start).max(1) as f64;
+        let slices = snapshot_slice_bounds(at_start, at_end);
         debug!(
             start_time = %query.start_time,
             end_time = %query.end_time,
+            effective_end_unix = at_end,
             window_secs = window_secs,
+            slice_count = slices.len(),
+            safe_lag_secs = Self::SAFE_LAG_SECS,
             "vm_repository.snapshot.start"
         );
-        let window = format!("{}s", (at_end - at_start).max(1));
 
         let source_selector = self.wparse_selector("wparse_receive_data", Vec::new());
-        let source_count_q = format!(
-            r#"sum by (source_type, source_name) ({})"#,
-            Self::counter_increase_expr(&source_selector, &window)
-        );
-
-        let parse_subqueries: Vec<String> = filters
-            .unwrap_or_default()
-            .iter()
-            .map(|f| {
-                let rule_regex = if f.rule_names.is_empty() {
-                    ".*".to_string()
-                } else {
-                    f.rule_names
-                        .iter()
-                        .map(|r| escape_regex_chars(r))
-                        .collect::<Vec<_>>()
-                        .join("|")
-                };
-                let selector = self.wparse_selector(
-                    "wparse_parse_all",
-                    vec![
-                        format!(r#"package_name="{}""#, f.package_name),
-                        format!(r#"rule_name=~"^{}$""#, rule_regex),
-                    ],
-                );
-                format!(
-                    r#"sum by (package_name, rule_name) ({})"#,
-                    Self::counter_increase_expr(&selector, &window)
-                )
-            })
-            .collect();
-        let parse_count_q = if parse_subqueries.is_empty() {
-            let selector = self.wparse_selector("wparse_parse_all", Vec::new());
-            format!(
-                r#"sum by (package_name, rule_name) ({})"#,
-                Self::counter_increase_expr(&selector, &window)
-            )
-        } else {
-            parse_subqueries.join(" or ")
+        let parse_selectors: Vec<String> = {
+            let filters = filters.unwrap_or_default();
+            if filters.is_empty() {
+                vec![self.wparse_selector("wparse_parse_all", Vec::new())]
+            } else {
+                filters
+                    .iter()
+                    .map(|f| {
+                        let rule_regex = if f.rule_names.is_empty() {
+                            ".*".to_string()
+                        } else {
+                            f.rule_names
+                                .iter()
+                                .map(|r| escape_regex_chars(r))
+                                .collect::<Vec<_>>()
+                                .join("|")
+                        };
+                        self.wparse_selector(
+                            "wparse_parse_all",
+                            vec![
+                                format!(r#"package_name="{}""#, f.package_name),
+                                format!(r#"rule_name=~"^{}$""#, rule_regex),
+                            ],
+                        )
+                    })
+                    .collect()
+            }
         };
-
         let sink_selector = self.wparse_selector(
             "wparse_send_to_sink",
             vec![Self::SINK_GROUP_EXCLUDE_MATCHER.to_string()],
         );
-        let sink_count_q = format!(
-            r#"sum by (sink_group, sink_name) ({})"#,
-            Self::counter_increase_expr(&sink_selector, &window)
-        );
 
         // 首个失败立即返回，避免继续给上游增加负担。
-        let source_count = self.instant_query(&source_count_q, at_end).await?;
-        let parse_count = self.instant_query(&parse_count_q, at_end).await?;
-        let sink_count = self.instant_query(&sink_count_q, at_end).await?;
+        let source_count = self
+            .query_snapshot_counts(&slices, &["source_type", "source_name"], |window| {
+                Self::sum_increase_by("source_type, source_name", &source_selector, window)
+            })
+            .await?;
+        let parse_count = self
+            .query_snapshot_counts(&slices, &["package_name", "rule_name"], |window| {
+                parse_selectors
+                    .iter()
+                    .map(|selector| {
+                        Self::sum_increase_by("package_name, rule_name", selector, window)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            })
+            .await?;
+        let sink_count = self
+            .query_snapshot_counts(&slices, &["sink_group", "sink_name"], |window| {
+                Self::sum_increase_by("sink_group, sink_name", &sink_selector, window)
+            })
+            .await?;
 
         debug!(
             source_count_rows = source_count.len(),
@@ -986,7 +1019,7 @@ impl VmRepository for VmHttpRepository {
             start,
             end,
             step_secs,
-            Self::series_to_points(&series),
+            Self::first_series_to_points(&series),
             fill_value,
         );
 
@@ -1045,12 +1078,12 @@ impl VmRepository for VmHttpRepository {
             vec![base_selector],
             &["package_name", "rule_name"],
             metric_mode,
-            |metric| {
-                let package_name = metric
+            |labels| {
+                let package_name = labels
                     .get("package_name")
                     .cloned()
                     .unwrap_or_else(|| "unknown".to_string());
-                let rule_name = metric
+                let rule_name = labels
                     .get("rule_name")
                     .cloned()
                     .unwrap_or_else(|| "unknown".to_string());
@@ -1096,8 +1129,8 @@ impl VmRepository for VmHttpRepository {
             selectors,
             &["package_name"],
             metric_mode,
-            |metric| {
-                metric
+            |labels| {
+                labels
                     .get("package_name")
                     .cloned()
                     .unwrap_or_else(|| "unknown".to_string())
@@ -1119,12 +1152,12 @@ impl VmRepository for VmHttpRepository {
             vec![selector],
             &["source_type", "source_name"],
             metric_mode,
-            |metric| {
-                let source_type = metric
+            |labels| {
+                let source_type = labels
                     .get("source_type")
                     .cloned()
                     .unwrap_or_else(|| "unknown".to_string());
-                let source_name = metric
+                let source_name = labels
                     .get("source_name")
                     .cloned()
                     .unwrap_or_else(|| "unknown".to_string());
@@ -1152,12 +1185,12 @@ impl VmRepository for VmHttpRepository {
             vec![selector],
             &["sink_group", "sink_name"],
             metric_mode,
-            |metric| {
-                let group = metric
+            |labels| {
+                let group = labels
                     .get("sink_group")
                     .cloned()
                     .unwrap_or_else(|| "unknown".to_string());
-                let sink = metric
+                let sink = labels
                     .get("sink_name")
                     .cloned()
                     .unwrap_or_else(|| "unknown".to_string());
@@ -1197,7 +1230,8 @@ struct VmQueryItem {
 
 #[derive(Debug, Clone)]
 struct VmSeriesValue {
-    metric: HashMap<String, String>,
+    /// 时序标签（VM API 的 metric 字段），不是指标名。
+    labels: HashMap<String, String>,
     #[allow(dead_code)]
     ts: f64,
     value: f64,
@@ -1222,7 +1256,8 @@ struct VmRangeItem {
 #[derive(Debug, Clone)]
 struct VmRangeSeries {
     #[allow(dead_code)]
-    metric: HashMap<String, String>,
+    /// 时序标签（VM API 的 metric 字段），不是指标名。
+    labels: HashMap<String, String>,
     values: Vec<VmPoint>,
 }
 
@@ -1267,9 +1302,9 @@ mod tests {
     }
 
     #[test]
-    fn series_to_points_preserves_nulls_for_invalid_values() {
+    fn first_series_to_points_preserves_nulls_for_invalid_values() {
         let series = vec![VmRangeSeries {
-            metric: HashMap::new(),
+            labels: HashMap::new(),
             values: vec![
                 VmPoint {
                     ts: 1782872640.0,
@@ -1282,7 +1317,7 @@ mod tests {
             ],
         }];
 
-        let points = VmHttpRepository::series_to_points(&series);
+        let points = VmHttpRepository::first_series_to_points(&series);
         assert_eq!(points.len(), 2);
         assert_eq!(points[0].value, Some(400.0));
         assert_eq!(points[1].value, None);
@@ -1309,7 +1344,7 @@ mod tests {
     #[test]
     fn snapshot_rates_use_unrounded_counts() {
         let row = |name: &str, value| VmSeriesValue {
-            metric: HashMap::from([
+            labels: HashMap::from([
                 ("package_name".into(), "pkg".into()),
                 ("rule_name".into(), name.into()),
             ]),
@@ -1349,12 +1384,12 @@ mod tests {
     #[test]
     fn sink_totals_include_unnamed_rows_before_rounding() {
         let row = |group: &str, name: Option<&str>, value| {
-            let mut metric = HashMap::from([("sink_group".into(), group.to_owned())]);
+            let mut labels = HashMap::from([("sink_group".into(), group.to_owned())]);
             if let Some(name) = name {
-                metric.insert("sink_name".into(), name.to_owned());
+                labels.insert("sink_name".into(), name.to_owned());
             }
             VmSeriesValue {
-                metric,
+                labels,
                 value,
                 ts: 0.0,
             }
@@ -1587,7 +1622,7 @@ mod tests {
         assert!(log[14]["query"].contains("fail_here"));
     }
 
-    /// 快照三次串行查询，固定同一结束时间。
+    /// 快照按天切片：7 天共 7 片 × 3 维，片内窗口 ≤1 天，跨片增量求和。
     #[actix_web::test]
     async fn snapshot_queries_three_dimensions_serially() {
         use super::{TimeRangeQuery, VmRepository};
@@ -1608,18 +1643,56 @@ mod tests {
         let snapshot = repo.fetch_snapshot_data(&range, None).await.unwrap();
         handle.stop(false).await;
         assert_eq!(snapshot.parses[0].logs.len(), 2);
-        assert_eq!(snapshot.parses[0].metrics.log_count, 20);
+        // 7 片各返回 12+8，求和后总量为 140。
+        assert_eq!(snapshot.parses[0].metrics.log_count, 140);
         let log = calls.lock().unwrap();
-        assert_eq!(log.len(), 3);
-        for (call, metric) in log.iter().zip([
+        assert_eq!(log.len(), 21);
+        let start = range.start_time.timestamp();
+        let end = range.end_time.timestamp();
+        let expected_times: Vec<String> = (1..=7)
+            .map(|day| (start + day * 86_400).min(end).to_string())
+            .collect();
+        for (dim, metric) in [
             "wparse_receive_data",
             "wparse_parse_all",
             "wparse_send_to_sink",
-        ]) {
-            assert_eq!(call["time"], range.end_time.timestamp().to_string());
-            assert!(call["query"].contains(metric) && call["query"].contains("[604800s]"));
-            assert!(!call["query"].contains(" or "));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dim_calls = &log[dim * 7..(dim + 1) * 7];
+            for (i, call) in dim_calls.iter().enumerate() {
+                assert_eq!(call["time"], expected_times[i]);
+                assert!(call["query"].contains(metric));
+                assert!(
+                    call["query"].contains("[86400s]"),
+                    "slice window must be one day, got {}",
+                    call["query"]
+                );
+                assert!(!call["query"].contains("[604800s]"));
+                assert!(!call["query"].contains(" or "));
+            }
         }
-        assert!(log[2]["query"].contains(VmHttpRepository::SINK_GROUP_EXCLUDE_MATCHER));
+        assert!(log[14]["query"].contains(VmHttpRepository::SINK_GROUP_EXCLUDE_MATCHER));
+    }
+
+    /// 短窗口快照仍一次查询，窗口等于整段时长。
+    #[actix_web::test]
+    async fn snapshot_queries_short_range_once_per_dimension() {
+        use super::{TimeRangeQuery, VmRepository};
+        use actix_web::HttpResponse;
+        let (repo, handle, calls) = mock_vm("/api/v1/query", |_p, _| {
+            HttpResponse::Ok().json(serde_json::json!({"data":{"result":[]}}))
+        })
+        .await;
+        let range = TimeRangeQuery::new("2026-12-08T00:00:00Z", "2026-12-08T01:00:00Z").unwrap();
+        let _ = repo.fetch_snapshot_data(&range, None).await.unwrap();
+        handle.stop(false).await;
+        let log = calls.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        for call in log.iter() {
+            assert_eq!(call["time"], range.end_time.timestamp().to_string());
+            assert!(call["query"].contains("[3600s]"));
+        }
     }
 }
